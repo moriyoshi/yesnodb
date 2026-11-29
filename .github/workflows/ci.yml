@@ -683,6 +683,12 @@ jobs:
         # Needs `openssl` for the certificates and `curl` for the readiness
         # probes; both are present on `ubuntu-latest`, and the script says so
         # itself if either is missing rather than failing obscurely.
+        #
+        # Both crates: `yesnoctl` is `yesno-server-utils`'s binary, not
+        # `yesno-server`'s. With only `-p yesno-server` built, the script
+        # stopped at its own "yesnoctl not built" check. That happened on every
+        # weekly run from at least 2026-09-13 to 2026-11-29 that reached this
+        # step, so for eleven weeks the drill never actually ran.
         run: |
-          cargo build --release -p yesno-server
+          cargo build --release -p yesno-server -p yesno-server-utils
           ./yesno-server/dist/two-node.sh

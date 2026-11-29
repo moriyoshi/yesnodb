@@ -6277,3 +6277,37 @@ same as a built one. Some of the 61 may never be compiled into anything.
 **Not verified:** the workflow has not run on GitHub. As with `ci.yml`, its
 first run is the test of the file. No compiled code changed, so the gates were
 not run.
+
+## 2026-11-29 -- The weekly failover drill had not run since September
+
+The `deep` job in `ci.yml` failed on every weekly run that GitHub still lists:
+2026-09-13 to 2026-11-29, apart from two cancelled runs. Two runs failed
+elsewhere: the aged-state measurement on 11-01, and several jobs at once on
+10-04. Every other failure was the same step, the two-node failover drill. That
+step built `cargo build --release -p yesno-server`, but `yesnoctl` is the binary
+of `yesno-server-utils`. So `yesno-server/dist/two-node.sh` stopped at its own
+check, "target/debug/yesnoctl not built", before starting a process. The
+script's header had always given the right command, with both crates. The step
+now builds both.
+
+**Nothing recorded the failure.** TODO had no entry for it. A red weekly run
+looks the same whichever step fails, and this one failed in seconds after
+twenty minutes of sanitizers. So the job reported failure every Sunday, and
+nobody read which step.
+
+**The drill was run locally before trusting the fix.** I made a fresh release
+build of both crates and ran the script, with `WORKDIR` under
+`.agents-workspace/tmp/drill/`. It exited 0 and went through every stage:
+certificates, both configurations, ingest of 5 000 pairs, the standby
+following, a live write reaching it, certificate rotation, a replica refusing
+writes, promotion to term 1, and a write accepted after it.
+
+Two error lines in its output are deliberate:
+- **`yesnoctl checkpoint` refused for `app`.** This is the drill showing that a
+  writer credential gets permission denied on an admin call. It is run under
+  `|| true`, so the drill shows the refusal but does not check it.
+- **"TLS reload refused".** This comes from the truncated certificate the
+  rotation stage writes on purpose.
+
+**Not verified:** the fixed step has not run on GitHub. The next Sunday run, or
+a `workflow_dispatch` with `run_deep`, is its test.
