@@ -31,6 +31,36 @@
 //! is the end of the newest sealed generation, or the checkpoint's
 //! `wal_replay_lsn` when no retained generation remains.
 //!
+//! # The active file is zero-filled ahead of the log
+//!
+//! Appending to the end of a file makes every `fdatasync` also persist the new
+//! file size, a journal commit on ext4. Measured 2026-11-30 on ext4 NVMe, 4 KiB
+//! writes: 3.5 ms p50 to extend a file, 1.1 ms p50 to overwrite a file already
+//! that long, and a single-row commit cost exactly the first, because it does
+//! exactly one `fdatasync`. Reserving blocks without changing the size
+//! (`fallocate --keep-size`), a sparse `set_len`, and a size-changing `fallocate`
+//! all measured like the first, because a first write into a block still
+//! changes metadata. Only real zeros help. So the writer writes zeros
+//! [`PREALLOC_CHUNK`] at a time ahead of [`WalWriter::end_lsn`], syncs them
+//! once, and commits then overwrite in place.
+//!
+//! **That makes the file longer than the log**, and three rules keep every
+//! reader correct:
+//!
+//! - **Past the logical end there are only zeros.** [`WalWriter::open`] cuts the
+//!   active file at the end of its last valid record, so no stale or torn bytes
+//!   survive behind the zeros. A stale *valid* record would otherwise sit at
+//!   exactly the offset its header names and decode as live once new records
+//!   reach it. Recovery's own cut is at or below that point and still removes
+//!   everything after it.
+//! - **A sealed generation is exactly its log.** [`WalWriter::rotate`] trims
+//!   the zeros before the rename, so a sealed file's length stays its logical
+//!   length, which the contiguity check relies on.
+//! - **Readers ask for the logical end, never the file length.**
+//!   [`log_bounds`] and [`read_log_range`] take it from the live writer in this
+//!   process when there is one, which is the replication leader's 50 ms poll,
+//!   and otherwise from a scan that stops at the first zero header.
+//!
 //! # Durability is explicit
 //!
 //! `append` writes; only `sync` makes it durable. They are separate so a batch
@@ -42,6 +72,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::{CodecError, Result};
 
@@ -70,6 +101,36 @@ impl Generation {
     }
 }
 
+/// How far ahead of the log the active file is zero-filled, and in what steps.
+///
+/// One step costs a write of this many zeros and one sync, inside the append
+/// that crosses into it, so it is a latency spike once per step. 4 MiB keeps
+/// that to a few milliseconds on an NVMe device; PostgreSQL uses 16 MiB segments.
+pub const PREALLOC_CHUNK: u64 = 4 << 20;
+
+/// The logical extent of each live writer's active file in this process, so
+/// that [`log_bounds`] and [`read_log_range`] can answer without scanning.
+///
+/// Keyed by the canonical path. A writer publishes `( active_base, active_len )`
+/// after every change and removes its entry when dropped.
+type LiveEnds = Mutex<std::collections::HashMap<PathBuf, Arc<Mutex<(u64, u64)>>>>;
+
+fn live_ends() -> &'static LiveEnds {
+    static LIVE: OnceLock<LiveEnds> = OnceLock::new();
+    LIVE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn live_end(path: &Path) -> Option<(u64, u64)> {
+    let key = std::fs::canonicalize(path).ok()?;
+    let entry = live_ends()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()?;
+    let end = *entry.lock().unwrap_or_else(|e| e.into_inner());
+    Some(end)
+}
+
 /// Immutable sealed generations followed by one append-only active file.
 pub struct WalWriter {
     file: File,
@@ -78,6 +139,12 @@ pub struct WalWriter {
     /// The LSN of byte 0 of the active file.
     active_base: u64,
     active_len: u64,
+    /// The active file's length: `active_len` plus the zeros written ahead of
+    /// it. Everything from `active_len` to here is zero.
+    allocated: u64,
+    /// This writer's entry in [`live_ends`], and the key it is filed under.
+    live: Arc<Mutex<(u64, u64)>>,
+    live_key: Option<PathBuf>,
     /// First record LSN for each commit version still retained, in file order.
     version_starts: Vec<(Version, u64)>,
     /// Durable **through this LSN** as of the last sync.
@@ -134,18 +201,74 @@ impl WalWriter {
             return Err(CodecError::Invariant("WAL generations are not contiguous"));
         }
 
+        // Cut at the end of the last valid record. Past it there may be the
+        // zeros this writer wrote ahead, or the torn tail of a crash, and the
+        // zero-fill rule needs it to be nothing at all. Recovery cuts at or
+        // below this point anyway, and a restore appends from exactly here.
+        let logical = if active_len == 0 {
+            0
+        } else {
+            scan_active_end(&mut file, active_len, active_base)?
+        };
+        if logical < active_len {
+            file.set_len(logical).map_err(io_err)?;
+            file.sync_all().map_err(io_err)?;
+        }
+        let active_len = logical;
+
+        let live_key = std::fs::canonicalize(&path).ok();
+        let live = Arc::new(Mutex::new((active_base, active_len)));
+        if let Some(key) = &live_key {
+            live_ends()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key.clone(), Arc::clone(&live));
+        }
         let mut writer = WalWriter {
             file,
             path,
             sealed,
             active_base,
             active_len,
+            allocated: active_len,
+            live,
+            live_key,
             version_starts: Vec::new(),
             synced: active_base + active_len,
             syncs: 0,
         };
         writer.rebuild_version_starts()?;
         Ok(writer)
+    }
+
+    /// Publish the logical extent to [`live_ends`] after a change.
+    fn publish(&self) {
+        *self.live.lock().unwrap_or_else(|e| e.into_inner()) = (self.active_base, self.active_len);
+    }
+
+    /// Write `bytes` at the logical end, zero-filling ahead first if they
+    /// would pass it.
+    ///
+    /// The zeros are synced at once, so that the commits which later overwrite
+    /// them find the file already that long and sync without a size change.
+    fn write_at_end(&mut self, bytes: &[u8]) -> Result<()> {
+        let need = self.active_len + bytes.len() as u64;
+        if need > self.allocated {
+            let target = need.div_ceil(PREALLOC_CHUNK) * PREALLOC_CHUNK;
+            let zeros = vec![0u8; (1 << 20).min((target - self.allocated) as usize)];
+            let mut at = self.allocated;
+            while at < target {
+                let n = zeros.len().min((target - at) as usize);
+                write_all_at(&self.file, at, &zeros[..n])?;
+                at += n as u64;
+            }
+            self.file.sync_data().map_err(io_err)?;
+            self.allocated = target;
+        }
+        write_all_at(&self.file, self.active_len, bytes)?;
+        self.active_len = need;
+        self.publish();
+        Ok(())
     }
 
     /// The first retained LSN across all generations.
@@ -214,9 +337,7 @@ impl WalWriter {
     ) -> Result<u64> {
         let lsn = self.end_lsn();
         let rec = Record::new(rtype, lsn, commit_version, term, body);
-        let bytes = rec.encode();
-        write_all_at(&self.file, self.active_len, &bytes)?;
-        self.active_len += bytes.len() as u64;
+        self.write_at_end(&rec.encode())?;
         self.note_version_start(commit_version, lsn);
         Ok(lsn)
     }
@@ -237,9 +358,7 @@ impl WalWriter {
     ) -> Result<u64> {
         let lsn = self.end_lsn();
         let rec = Record::commit_marker(rtype, lsn, commit_version, term, time);
-        let bytes = rec.encode();
-        write_all_at(&self.file, self.active_len, &bytes)?;
-        self.active_len += bytes.len() as u64;
+        self.write_at_end(&rec.encode())?;
         self.note_version_start(commit_version, lsn);
         Ok(lsn)
     }
@@ -268,8 +387,7 @@ impl WalWriter {
             return Ok(());
         }
         let starts = version_starts(frames, first_lsn)?;
-        write_all_at(&self.file, self.active_len, frames)?;
-        self.active_len += frames.len() as u64;
+        self.write_at_end(frames)?;
         for (version, lsn) in starts {
             self.note_version_start(version, lsn);
         }
@@ -351,9 +469,11 @@ impl WalWriter {
             let keep = lsn - self.active_base;
             self.file.set_len(keep).map_err(io_err)?;
             self.active_len = keep;
+            self.allocated = keep;
         } else {
             self.file.set_len(0).map_err(io_err)?;
             self.active_len = 0;
+            self.allocated = 0;
             self.active_base = lsn;
 
             let crossing = self
@@ -391,6 +511,7 @@ impl WalWriter {
         self.synced = self.synced.min(end_lsn);
         self.version_starts
             .retain(|&(_, record_lsn)| record_lsn < end_lsn);
+        self.publish();
         sync_parent(&self.path)?;
         Ok(())
     }
@@ -399,6 +520,12 @@ impl WalWriter {
     pub fn rotate(&mut self) -> Result<()> {
         if self.active_len == 0 {
             return Ok(());
+        }
+        // A sealed generation is exactly its log: its length is what the
+        // contiguity check and every reader take as its end.
+        if self.allocated > self.active_len {
+            self.file.set_len(self.active_len).map_err(io_err)?;
+            self.allocated = self.active_len;
         }
         self.file.sync_all().map_err(io_err)?;
         let end = self.end_lsn();
@@ -432,7 +559,9 @@ impl WalWriter {
         self.file = new_file;
         self.active_base = end;
         self.active_len = 0;
+        self.allocated = 0;
         self.synced = end;
+        self.publish();
         rename_sync?;
         file_sync?;
         create_sync?;
@@ -475,6 +604,51 @@ impl WalWriter {
         self.version_starts = version_starts(&self.read_all()?, self.base())?;
         Ok(())
     }
+}
+
+impl Drop for WalWriter {
+    fn drop(&mut self) {
+        let Some(key) = &self.live_key else { return };
+        let mut map = live_ends().lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(key)
+            .is_some_and(|entry| Arc::ptr_eq(entry, &self.live))
+        {
+            map.remove(key);
+        }
+    }
+}
+
+/// The length of the active file's log: the offset just past its last valid
+/// record, read frame by frame so that a long log is never held in memory.
+///
+/// Stops where recovery's scan stops: a zero header (the zeros written ahead),
+/// a torn or short frame, a CRC mismatch, or a frame whose LSN disagrees with
+/// its position. A frame of an unknown type is an error, as it is in recovery.
+fn scan_active_end(file: &mut File, len: u64, base: u64) -> Result<u64> {
+    file.rewind().map_err(io_err)?;
+    let mut reader = std::io::BufReader::with_capacity(1 << 20, &*file);
+    let mut at = 0u64;
+    let mut frame = Vec::new();
+    while at + crate::wal::record::HEADER as u64 <= len {
+        frame.resize(crate::wal::record::HEADER, 0);
+        reader.read_exact(&mut frame).map_err(io_err)?;
+        let Some(total) = Record::peek_framed_len(&frame) else {
+            break;
+        };
+        if total < crate::wal::record::HEADER || at + total as u64 > len {
+            break;
+        }
+        frame.resize(total, 0);
+        reader
+            .read_exact(&mut frame[crate::wal::record::HEADER..])
+            .map_err(io_err)?;
+        match Record::decode(&frame, base + at)? {
+            Some((_, n)) => at += n as u64,
+            None => break,
+        }
+    }
+    Ok(at)
 }
 
 fn version_starts(bytes: &[u8], base: u64) -> Result<Vec<(Version, u64)>> {
@@ -608,17 +782,31 @@ fn catalog(path: &Path, base_if_empty: u64) -> Result<(Vec<Generation>, u64, u64
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(io_err(error)),
         };
-        let active_len = match active.as_ref() {
+        let physical = match active.as_ref() {
             Some(file) => file.metadata().map_err(io_err)?.len(),
             None => 0,
         };
-        let active_base = if active_len == 0 {
-            sealed.last().map_or(base_if_empty, Generation::end)
-        } else {
-            read_first_frame(active.as_mut().unwrap(), active_len)?
-                .as_deref()
-                .and_then(Record::peek_lsn)
-                .unwrap_or(base_if_empty)
+        // The logical extent, never the file's length: the file runs on in
+        // zeros past the log. From the live writer when there is one in this
+        // process, which is the replication leader's poll. But only when it
+        // agrees with the listing: between a rotation's rename and the writer
+        // publishing its new base it still names the old generation, and the
+        // file itself (absent or empty, so length 0 at the sealed end) is the
+        // right answer for that window, as it was before preallocation.
+        let sealed_end = sealed.last().map(Generation::end);
+        let (active_base, active_len) = match live_end(path) {
+            Some((base, len)) if sealed_end.is_none_or(|end| end == base) => {
+                (base, len.min(physical))
+            }
+            _ if physical == 0 => (sealed_end.unwrap_or(base_if_empty), 0),
+            _ => {
+                let file = active.as_mut().unwrap();
+                let base = read_first_frame(file, physical)?
+                    .as_deref()
+                    .and_then(Record::peek_lsn)
+                    .unwrap_or(base_if_empty);
+                (base, scan_active_end(file, physical, base)?)
+            }
         };
         if discover_generations(path)?.as_ref() != Some(&sealed) {
             continue;
@@ -776,6 +964,102 @@ mod tests {
         }
     }
 
+    /// The file is zero-filled ahead of the log, and nothing that reads the log
+    /// may see the zeros. `log_bounds` and `read_log_range` must give the
+    /// logical end both while the writer is live in this process and after it
+    /// is gone, when they have to scan for it.
+    #[test]
+    fn the_log_ends_at_its_last_record_although_the_file_runs_on() {
+        let p = tmp("prealloc-bounds");
+        let _c = Cleanup(p.clone());
+        let mut w = WalWriter::open(&p, 0).unwrap();
+        for v in 1..=3 {
+            w.append(RecType::ChunkDelta, v, 0, vec![v as u8; 24])
+                .unwrap();
+        }
+        w.sync().unwrap();
+        let end = w.end_lsn();
+        let physical = std::fs::metadata(&p).unwrap().len();
+        assert_eq!(
+            physical, PREALLOC_CHUNK,
+            "the file is zero-filled a chunk ahead"
+        );
+        assert!(end < physical);
+
+        assert_eq!(log_bounds(&p, 0).unwrap(), (0, end), "from the live writer");
+        let bytes = read_log_range(&p, 0, 0, physical as usize).unwrap();
+        assert_eq!(bytes.len() as u64, end, "no zeros past the log are read");
+        drop(w);
+        assert_eq!(log_bounds(&p, 0).unwrap(), (0, end), "from a scan");
+        let bytes = read_log_range(&p, 0, 0, physical as usize).unwrap();
+        assert_eq!(bytes.len() as u64, end);
+        assert_eq!(Scanner::new(&bytes, 0).count(), 3);
+    }
+
+    /// A reopen cuts the active file at its last valid record, and that cut is
+    /// what keeps a crash's leftovers from coming back. Writeback can persist a
+    /// later record while an earlier one is torn. Without the cut, a new
+    /// record the size of the torn one ends exactly where the intact later one
+    /// begins, at the offset its own header names, and a scan reads it as live.
+    #[test]
+    fn a_reopen_cuts_a_torn_tail_so_a_later_record_cannot_return() {
+        let p = tmp("prealloc-torn");
+        let _c = Cleanup(p.clone());
+        let (first, torn, later) = {
+            let mut w = WalWriter::open(&p, 0).unwrap();
+            let first = w.append(RecType::ChunkDelta, 1, 0, vec![1; 24]).unwrap();
+            let torn = w.append(RecType::ChunkDelta, 2, 0, vec![2; 24]).unwrap();
+            let later = w.append(RecType::ChunkDelta, 3, 0, vec![3; 24]).unwrap();
+            w.sync().unwrap();
+            (first, torn, later)
+        };
+        // Tear the middle record's body, leaving the one after it intact.
+        let f = OpenOptions::new().write(true).open(&p).unwrap();
+        write_all_at(&f, torn + 48, &[0xff; 8]).unwrap();
+        drop(f);
+
+        let mut w = WalWriter::open(&p, 0).unwrap();
+        assert_eq!(w.end_lsn(), torn, "the log ends before the torn record");
+        let again = w.append(RecType::ChunkDelta, 4, 0, vec![4; 24]).unwrap();
+        assert_eq!(again, torn);
+        assert_eq!(
+            w.end_lsn(),
+            later,
+            "the new record ends where the intact one began"
+        );
+        w.sync().unwrap();
+        let bytes = w.read_all().unwrap();
+        let versions: Vec<u64> = Scanner::new(&bytes, 0)
+            .map(|r| r.unwrap().commit_version)
+            .collect();
+        assert_eq!(
+            versions,
+            vec![1, 4],
+            "version 3 came back from behind the cut"
+        );
+        let _ = first;
+    }
+
+    /// A sealed generation's length is its log, with no zeros, because the
+    /// contiguity check and every reader take a sealed file's length as its end.
+    #[test]
+    fn rotation_trims_the_zeros_before_sealing() {
+        let p = tmp("prealloc-rotate");
+        let _c = Cleanup(p.clone());
+        let mut w = WalWriter::open(&p, 0).unwrap();
+        w.append(RecType::ChunkDelta, 1, 0, vec![1; 24]).unwrap();
+        let end = w.end_lsn();
+        w.rotate().unwrap();
+        let sealed = generation_path(&p, 0);
+        assert_eq!(std::fs::metadata(&sealed).unwrap().len(), end);
+        w.append(RecType::ChunkDelta, 2, 0, vec![2; 24]).unwrap();
+        let after = w.end_lsn();
+        assert_eq!(log_bounds(&p, 0).unwrap(), (0, after));
+        drop(w);
+        assert_eq!(log_bounds(&p, 0).unwrap(), (0, after));
+        assert_eq!(WalWriter::open(&p, 0).unwrap().end_lsn(), after);
+    }
+
     #[test]
     fn an_appended_record_scans_back_at_the_lsn_it_reported() {
         let p = tmp("roundtrip");
@@ -911,7 +1195,14 @@ mod tests {
         w.sync().unwrap();
 
         assert!(generation_path(&p, 0).exists());
-        assert_eq!(std::fs::metadata(&p).unwrap().len(), w.end_lsn() - boundary);
+        // The sealed generation is exactly the first record, and the bounds
+        // run through the active one. Not the active file's length, which runs
+        // on in zeros past the log.
+        assert_eq!(
+            std::fs::metadata(generation_path(&p, 0)).unwrap().len(),
+            boundary
+        );
+        assert_eq!(log_bounds(&p, 0).unwrap(), (0, w.end_lsn()));
         let bytes = read_log_range(&p, 0, 0, w.end_lsn() as usize).unwrap();
         let got: Vec<Record> = Scanner::new(&bytes, 0).map(|r| r.unwrap()).collect();
         assert_eq!(
@@ -932,6 +1223,14 @@ mod tests {
             w.sync().unwrap();
             w.end_lsn()
         };
+        // `rotate` trims the zeros written ahead and then renames, so a crash
+        // after the rename finds a generation that is exactly its log.
+        OpenOptions::new()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_len(end)
+            .unwrap();
         std::fs::rename(&p, generation_path(&p, 0)).unwrap();
 
         let w = WalWriter::open(&p, 999_999).unwrap();

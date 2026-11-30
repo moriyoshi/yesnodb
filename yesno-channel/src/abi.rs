@@ -23,7 +23,9 @@ pub enum Status {
     Ok = 0,
     InvalidArgument = 1,
     Internal = 2,
-    /// No database in the slot: a follower is rebootstrapping.
+    /// Retryable: no database in the slot because a follower is
+    /// rebootstrapping, or the engine is overloaded (every reader slot taken,
+    /// or the commit ring full). Nothing was granted or applied.
     Unavailable = 3,
     /// The pinned version was evicted.
     SnapshotTooOld = 4,

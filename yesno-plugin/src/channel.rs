@@ -1343,6 +1343,10 @@ pub fn requires_greeting(kind: Kind) -> bool {
 fn status_from_core(e: &yesno_core::CodecError) -> Status {
     match e {
         yesno_core::CodecError::SnapshotTooOld { .. } => Status::SnapshotTooOld,
+        // Overload: retryable, and nothing was granted or applied. The channel's
+        // retryable status, as for an empty slot; `Internal` until 2026-11-30.
+        yesno_core::CodecError::ReaderRegistryFull { .. }
+        | yesno_core::CodecError::CommitRingFull => Status::Unavailable,
         _ => Status::Internal,
     }
 }
@@ -2001,5 +2005,26 @@ mod tests {
         assert_eq!(again, 0, "the poisoned handle's slot comes back for reuse");
         assert_ne!(again, second, "and it is not the live handle's slot");
         assert_eq!(s.outstanding().1, 2);
+    }
+
+    /// Overload is retryable and says so. Both errors were `Invariant`s and
+    /// reached a peer as `Internal` until 2026-11-30, when an external load test
+    /// found its client could only back off by matching the message.
+    #[test]
+    fn overload_is_unavailable_rather_than_internal() {
+        use crate::abi::Status;
+        use yesno_core::CodecError;
+        let full = CodecError::ReaderRegistryFull {
+            which: "the snapshot registry",
+        };
+        assert_eq!(super::status_from_core(&full), Status::Unavailable);
+        assert_eq!(
+            super::status_from_core(&CodecError::CommitRingFull),
+            Status::Unavailable
+        );
+        assert_eq!(
+            super::status_from_core(&CodecError::Invariant("anything else")),
+            Status::Internal
+        );
     }
 }

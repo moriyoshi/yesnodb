@@ -94,6 +94,8 @@ pub struct GuardedFlight {
     /// against the old one. `Arc::ptr_eq` is the identity that matters here --
     /// the same allocation, not merely an equal path.
     service: ServiceCache,
+    /// `server.flight.ticket_lease_secs`, for every service this builds.
+    ticket_lease: std::time::Duration,
     version: &'static str,
 }
 
@@ -106,8 +108,16 @@ impl GuardedFlight {
             db,
             follower_status,
             service: Arc::new(std::sync::Mutex::new(None)),
+            ticket_lease: YesnoFlightService::DEFAULT_TICKET_LEASE,
             version: env!("CARGO_PKG_VERSION"),
         }
+    }
+
+    /// The ticket lease every service built here takes; see
+    /// `server.flight.ticket_lease_secs`.
+    pub fn with_ticket_lease(mut self, ticket_lease: std::time::Duration) -> GuardedFlight {
+        self.ticket_lease = ticket_lease;
+        self
     }
 
     /// The service and the term to answer with, or a refusal saying why not.
@@ -144,7 +154,7 @@ impl GuardedFlight {
                 return Ok((service.clone(), term));
             }
         }
-        let service = YesnoFlightService::new(db.clone());
+        let service = YesnoFlightService::with_ticket_lease(db.clone(), self.ticket_lease);
         *cached = Some((db.clone(), service.clone()));
         Ok((service, term))
     }

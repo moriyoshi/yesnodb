@@ -1893,7 +1893,9 @@ impl Db {
         }
         // Refusing beats running unregistered: an unregistered reader makes
         // `safe_version` a lie and lets reclamation free data it is reading.
-        Err(CodecError::Invariant("snapshot registry is full"))
+        Err(CodecError::ReaderRegistryFull {
+            which: "the snapshot registry",
+        })
     }
 
     /// Highest version the memtable may forget, given every live reader.
@@ -1990,6 +1992,13 @@ impl Db {
             .iter()
             .filter(|s| s.load(Ordering::Acquire) != FREE)
             .count()
+    }
+
+    /// How many snapshots this handle can hold at once: `DbOptions::max_readers`.
+    /// A layer that parks snapshots of its own, as the Flight service's ticket
+    /// leases do, needs it to leave room for every other reader.
+    pub fn max_readers(&self) -> usize {
+        self.inner.readers.len()
     }
 
     pub fn batch(&self) -> WriteBatch {
@@ -4239,7 +4248,7 @@ impl WriteBatch {
             .inner
             .oracle
             .begin(participants.len() as u32)
-            .ok_or(CodecError::Invariant("commit ring is full"))?;
+            .ok_or(CodecError::CommitRingFull)?;
 
         // Resolve, **outside every memtable lock**, the chunks this batch will
         // ask the store for.
@@ -5930,9 +5939,11 @@ mod tests {
         // computing the *same wrong* answer also round-trip perfectly, so a
         // round trip alone cannot see this — the shard the bytes landed in has
         // to be observed directly.
+        // The log's end, not the file's length: the first append zero-fills
+        // the file a chunk ahead, and later ones leave its length alone.
         let wal_len = |s: usize| {
-            std::fs::metadata(dir.join(format!("shard-{s:04}.wal")))
-                .map(|m| m.len())
+            crate::wal::log_bounds(dir.join(format!("shard-{s:04}.wal")), 0)
+                .map(|(_, end)| end)
                 .unwrap_or(0)
         };
         let key = (0..2_000u64)

@@ -433,3 +433,90 @@ async fn a_lease_that_never_expires_does_not_overflow_the_clock() {
 
     let _ = stop.send(());
 }
+
+/// **Leases must never wedge the reader registry.** Every `GetFlightInfo` parks
+/// a snapshot for the lease's lifetime, one per version, and a snapshot holds a
+/// reader slot. Before 2026-11-30 expired leases were swept only after a new
+/// snapshot had been taken, so once leases filled `max_readers` every read
+/// failed with "snapshot registry is full", and kept failing after the leases
+/// expired, because the sweep never ran again. An external load test held a
+/// server in that state for minutes after its load stopped.
+///
+/// Here four slots and eight versions: leases alone would need eight. Every
+/// `GetFlightInfo` must succeed, and so must a read that comes in after the
+/// leases have expired by a route that never takes one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leases_never_fill_the_reader_registry_and_wedge_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(
+        Db::open_with(
+            dir.path(),
+            DbOptions {
+                shards: 2,
+                max_readers: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let lease = std::time::Duration::from_millis(500);
+    let (url, stop) = serve_with_lease(db.clone(), lease).await;
+    let mut client = client_for(url).await;
+
+    for i in 0..8u64 {
+        db.insert(7, i).unwrap();
+        let info = client
+            .get_flight_info(FlightDescriptor::new_cmd(7u64.to_le_bytes().to_vec()))
+            .await
+            .unwrap_or_else(|e| panic!("GetFlightInfo {i} of 8 was refused: {e}"));
+        assert_eq!(info.into_inner().total_records, i as i64 + 1);
+    }
+
+    tokio::time::sleep(lease * 3).await;
+    // Version 0, "whatever is current": a ticket this route never leases, which
+    // is how the external client worked around the wedge. It must work again
+    // once the leases are stale even though no `GetFlightInfo` follows.
+    let got = drain(&mut client, Ticket::whole_key(0, 7).encode())
+        .await
+        .expect("a read after the leases expired must not find the registry full");
+    assert_eq!(got, (0..8).collect::<BTreeSet<u64>>());
+
+    let _ = stop.send(());
+}
+
+/// A ticket whose expression is a bare key must not be answered from a
+/// different key. The server mints such tickets with the header's key equal
+/// to the expression's, but a client can build one, and the Go, Python and
+/// Java clients all can. Until 2026-11-30 the bare-key path streamed the
+/// header's key and ignored the expression's: an external client that left the
+/// header at 0 silently read key 0's empty set. A disagreement is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bare_key_ticket_whose_keys_disagree_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    db.insert_many(5, &[1, 2, 3]).unwrap();
+    let (url, stop) = serve(db.clone()).await;
+    let mut client = client_for(url).await;
+
+    let agreeing = Ticket::with_expr(
+        0,
+        5,
+        yesno_flight::AnyExpr::Set(yesno_flight::SetExpr::Key(5)),
+    );
+    assert_eq!(
+        drain(&mut client, agreeing.encode()).await.unwrap(),
+        BTreeSet::from([1, 2, 3])
+    );
+
+    let disagreeing = Ticket::with_expr(
+        0,
+        0,
+        yesno_flight::AnyExpr::Set(yesno_flight::SetExpr::Key(5)),
+    );
+    let refused = drain(&mut client, disagreeing.encode())
+        .await
+        .expect_err("a ticket naming key 0 in its header and key 5 in its expression");
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused}");
+
+    let _ = stop.send(());
+}

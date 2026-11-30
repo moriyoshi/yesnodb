@@ -89,8 +89,13 @@ fn windowed_source(
         // normalization, which is the argument for having one evaluator behind
         // both transports: a cost asymmetry between them is a bug in exactly
         // the way a result asymmetry would be.
-        Some(AnyExpr::Set(SetExpr::Key(_))) => Ok(Box::new(
-            snap.key_stream_prefix_range(t.key, from, t.prefix_hi)
+        //
+        // The expression's own key, not `t.key`: when a ticket carries an
+        // expression, the expression is the authority. `do_get` refuses a
+        // ticket whose two keys disagree before it gets here, so this is the
+        // same key either way, said in the place that would otherwise be wrong.
+        Some(AnyExpr::Set(SetExpr::Key(k))) => Ok(Box::new(
+            snap.key_stream_prefix_range(*k, from, t.prefix_hi)
                 .map_err(engine_status)?,
         )),
         Some(AnyExpr::Set(e)) => {
@@ -151,6 +156,14 @@ fn engine_status(e: CodecError) -> Status {
         e @ CodecError::SnapshotTooOld { .. } => Status::aborted(format!(
             "{e}. Retry at a fresh snapshot; a long scan can resume from the key named here."
         )),
+        // Overload, and safe to retry after backing off: nothing was granted
+        // and nothing was applied. `resource_exhausted`, as for this service's
+        // own caps. Both were `Invariant`s and reached clients as `internal`
+        // until 2026-11-30, so a client could only back off by matching the
+        // message text.
+        e @ (CodecError::ReaderRegistryFull { .. } | CodecError::CommitRingFull) => {
+            Status::resource_exhausted(format!("{e}"))
+        }
         other => Status::internal(format!("{other:?}")),
     }
 }
@@ -551,8 +564,13 @@ pub struct YesnoFlightService {
     /// parked here pins the version for exactly as long as it lives. A lease is
     /// therefore a registered reader with a deadline, and needs no new
     /// retention mechanism.
-    leases: Arc<std::sync::Mutex<std::collections::HashMap<u64, TicketLease>>>,
+    leases: LeaseMap,
     lease_ttl: std::time::Duration,
+    /// At most this many leases at once: half of `max_readers`, so leases
+    /// alone can never take the slots every other reader of the same database
+    /// needs (`DoGet` itself, the plugin channel, replication). The oldest
+    /// lease goes first.
+    lease_cap: usize,
     /// How long `GetFlightInfo` will wait for a requested version to become
     /// readable before refusing.
     ///
@@ -634,6 +652,70 @@ impl RequestCounts {
 struct TicketLease {
     snap: yesno_core::Snapshot,
     expires: std::time::Instant,
+}
+
+#[cfg(feature = "server")]
+type LeaseMap = Arc<std::sync::Mutex<std::collections::HashMap<u64, TicketLease>>>;
+
+/// Release leases to free a reader slot: every expired one, or failing that the
+/// oldest live one. Returns whether any lease was released.
+///
+/// Releasing a live lease costs nothing that matters: a `DoGet` that finds no
+/// lease re-opens its version with `snapshot_at`, which answers unless a
+/// checkpoint has reclaimed the version since. A full registry costs every read.
+///
+/// The released snapshots are dropped after the lock is let go, since
+/// releasing a slot may touch the shared reader registry.
+#[cfg(feature = "server")]
+fn release_leases(leases: &LeaseMap) -> bool {
+    let released: Vec<TicketLease> = {
+        let mut map = leases.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        let mut victims: Vec<u64> = map
+            .iter()
+            .filter(|(_, lease)| lease.expires <= now)
+            .map(|(version, _)| *version)
+            .collect();
+        if victims.is_empty() {
+            victims.extend(
+                map.iter()
+                    .min_by_key(|(_, lease)| lease.expires)
+                    .map(|(version, _)| *version),
+            );
+        }
+        victims
+            .into_iter()
+            .filter_map(|version| map.remove(&version))
+            .collect()
+    };
+    !released.is_empty()
+}
+
+/// Open a snapshot, releasing ticket leases while the reader registry is full.
+///
+/// **Every snapshot this service takes goes through here**, and that is the
+/// fix for a wedge an external load test found on 2026-11-30. Leases were
+/// swept only inside [`YesnoFlightService::hold`], which runs after a snapshot
+/// has been granted. Once leases filled the registry no snapshot was granted,
+/// so nothing swept, and every read failed until restart, including reads
+/// that take no lease. A refusal now releases leases and retries. It gives up
+/// only when no lease is left to release, and then the slots belong to readers
+/// this service cannot release, and `resource_exhausted` is the truth.
+#[cfg(feature = "server")]
+fn open_with_room<T>(
+    leases: &LeaseMap,
+    mut open: impl FnMut() -> std::result::Result<T, CodecError>,
+) -> std::result::Result<T, CodecError> {
+    loop {
+        match open() {
+            Err(e @ CodecError::ReaderRegistryFull { .. }) => {
+                if !release_leases(leases) {
+                    return Err(e);
+                }
+            }
+            other => return other,
+        }
+    }
 }
 
 #[cfg(feature = "server")]
@@ -1298,6 +1380,7 @@ impl YesnoFlightService {
     /// where `DoGet` re-opens by version and may be refused.
     pub fn with_ticket_lease(db: Arc<Db>, lease_ttl: std::time::Duration) -> Self {
         YesnoFlightService {
+            lease_cap: (db.max_readers() / 2).max(1),
             db,
             leases: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             lease_ttl,
@@ -1330,6 +1413,18 @@ impl YesnoFlightService {
         let now = std::time::Instant::now();
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         leases.retain(|_, lease| lease.expires > now);
+        // Make room under the cap, oldest first. A lease for this same version
+        // is replaced below rather than added, so it needs no room.
+        while leases.len() >= self.lease_cap && !leases.contains_key(&snap.version()) {
+            let Some(oldest) = leases
+                .iter()
+                .min_by_key(|(_, lease)| lease.expires)
+                .map(|(version, _)| *version)
+            else {
+                break;
+            };
+            leases.remove(&oldest);
+        }
         // `checked_add`, because `Instant + Duration` **panics** on overflow and
         // `with_ticket_lease( db, Duration::MAX )` — the obvious spelling of "never
         // expire" — is a plausible argument to a public constructor. Saturating to
@@ -1433,13 +1528,14 @@ impl FlightService for YesnoFlightService {
         _r: Request<Criteria>,
     ) -> Result<Response<Self::ListFlightsStream>, Status> {
         let db = self.db.clone();
+        let leases = Arc::clone(&self.leases);
         let span = tracing::Span::current();
         // `spawn_blocking`: walking the index can fault the mmap, and parking a
         // reactor thread on a major fault is how an async server stalls
         // invisibly — the same rule `do_get` follows.
         let keys = tokio::task::spawn_blocking(move || {
             span.in_scope(move || -> Result<Vec<(u64, u64)>, Status> {
-                let snap = db.snapshot().map_err(engine_status)?;
+                let snap = open_with_room(&leases, || db.snapshot()).map_err(engine_status)?;
                 let version = snap.version();
                 let keys = snap.keys().map_err(engine_status)?;
                 Ok(keys.into_iter().map(|k| (k, version)).collect())
@@ -1504,6 +1600,7 @@ impl FlightService for YesnoFlightService {
                 // coordinator fanning one query across endpoints depends on.
                 // The wait only removes a refusal that was purely about timing.
                 let db = self.db.clone();
+                let leases = Arc::clone(&self.leases);
                 let wait = self.visibility_wait;
                 tokio::task::spawn_blocking(move || {
                     if !wait.is_zero() {
@@ -1513,12 +1610,12 @@ impl FlightService for YesnoFlightService {
                         // which this wait cannot.
                         let _ = db.wait_visible(version, wait);
                     }
-                    db.snapshot_at(version)
+                    open_with_room(&leases, || db.snapshot_at(version))
                 })
                 .await
                 .map_err(|e| Status::internal(e.to_string()))?
             }
-            None => self.db.snapshot(),
+            None => open_with_room(&self.leases, || self.db.snapshot()),
         }
         .map_err(engine_status)?;
         tracing::Span::current().record("query.version", snap.version());
@@ -1611,7 +1708,23 @@ impl FlightService for YesnoFlightService {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let raw = r.into_inner().ticket;
         let t = Ticket::decode(&raw).ok_or_else(|| Status::invalid_argument("malformed ticket"))?;
+        // A bare-key expression names its key twice, once in the header and
+        // once in the expression, and the server always mints the two equal.
+        // A client building its own ticket can make them disagree, and the
+        // header's key also labels every row returned, so neither can simply
+        // win: refuse. Until 2026-11-30 the header silently won, and an
+        // external client that left it at 0 read key 0's empty set.
+        if let Some(AnyExpr::Set(SetExpr::Key(k))) = &t.expr {
+            if *k != t.key {
+                return Err(Status::invalid_argument(format!(
+                    "the ticket names key {} in its header and key {k} in its expression; \
+                     they must agree",
+                    t.key
+                )));
+            }
+        }
         let db = self.db.clone();
+        let leases = Arc::clone(&self.leases);
         // Resolved here, not inside the worker: the closure is `move` and
         // owns `db` alone, and the lease map belongs to the service.
         let leased = self.leased(t.version);
@@ -1649,7 +1762,7 @@ impl FlightService for YesnoFlightService {
                 // carries, and honouring it as a version would refuse every such
                 // caller with `VersionReclaimed` the moment the database checkpoints.
                 let snap = match t.version {
-                    0 => db.snapshot(),
+                    0 => open_with_room(&leases, || db.snapshot()),
                     // The lease first: it is the same snapshot `GetFlightInfo`
                     // answered from, so a checkpoint in between cannot refuse it.
                     // Falling back to `snapshot_at` is deliberate rather than
@@ -1657,7 +1770,7 @@ impl FlightService for YesnoFlightService {
                     // another process, and refusing those would be a regression.
                     v => match leased {
                         Some(snap) => Ok(snap),
-                        None => db.snapshot_at(v),
+                        None => open_with_room(&leases, || db.snapshot_at(v)),
                     },
                 };
                 let snap = match snap {
@@ -2511,9 +2624,12 @@ impl FlightService for YesnoFlightService {
                 let key = u64::from_le_bytes(bytes[..8].try_into().unwrap());
                 let ordinal = u64::from_le_bytes(bytes[8..].try_into().unwrap());
                 let db = self.db.clone();
+                let leases = Arc::clone(&self.leases);
                 let span = tracing::Span::current();
                 let present = tokio::task::spawn_blocking(move || {
-                    span.in_scope(move || db.snapshot()?.contains(key, ordinal))
+                    span.in_scope(move || {
+                        open_with_room(&leases, || db.snapshot())?.contains(key, ordinal)
+                    })
                 })
                 .await
                 .map_err(|e| Status::internal(e.to_string()))?
@@ -2599,5 +2715,30 @@ impl FlightService for YesnoFlightService {
         Ok(Response::new(
             futures::stream::iter(actions.into_iter().map(Ok)).boxed(),
         ))
+    }
+}
+
+#[cfg(all(test, feature = "server"))]
+mod tests {
+    use super::*;
+
+    /// Overload is `resource_exhausted`, the code this service already uses for
+    /// its own caps, so a client can back off without reading the message. Both
+    /// errors were `Invariant`s that reached clients as `internal` until
+    /// 2026-11-30.
+    #[test]
+    fn overload_is_resource_exhausted_rather_than_internal() {
+        let full = CodecError::ReaderRegistryFull {
+            which: "the snapshot registry",
+        };
+        assert_eq!(engine_status(full).code(), tonic::Code::ResourceExhausted);
+        assert_eq!(
+            engine_status(CodecError::CommitRingFull).code(),
+            tonic::Code::ResourceExhausted
+        );
+        assert_eq!(
+            engine_status(CodecError::Invariant("anything else")).code(),
+            tonic::Code::Internal
+        );
     }
 }

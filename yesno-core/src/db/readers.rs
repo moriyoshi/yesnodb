@@ -286,9 +286,9 @@ impl ReaderRegistration {
             write_u64(&mut map, off, me);
             return Ok(ReaderRegistration { map, slot, lock });
         }
-        Err(CodecError::Invariant(
-            "the reader registry is full; no slot is free",
-        ))
+        Err(CodecError::ReaderRegistryFull {
+            which: "the shared reader registry",
+        })
     }
 }
 

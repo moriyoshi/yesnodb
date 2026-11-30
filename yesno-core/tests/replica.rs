@@ -230,10 +230,12 @@ fn opening_a_replica_leaves_its_log_byte_identical() {
     // A **leader** open on the same directory does write one, which is what
     // makes the suppression above a difference rather than a coincidence.
     drop(replica);
-    let n_before = std::fs::read(&wal).unwrap().len();
+    // The log's end, not the file's length: appends zero-fill the file ahead
+    // of the log, and a leader open first cuts those zeros.
+    let n_before = yesno_core::wal::log_bounds(&wal, 0).unwrap().1;
     let promoted = Db::open_with(replica_dir.path(), opts(1)).unwrap();
     assert!(
-        std::fs::read(&wal).unwrap().len() > n_before,
+        yesno_core::wal::log_bounds(&wal, 0).unwrap().1 > n_before,
         "a leader open wrote no epoch fence, so this test proves nothing"
     );
     drop(promoted);

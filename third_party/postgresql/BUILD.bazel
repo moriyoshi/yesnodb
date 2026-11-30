@@ -80,6 +80,18 @@ alias(
 # Fixed-major aliases are inputs to crate-universe build scripts. Repository
 # rules run before analysis and cannot consume the configuration-dependent
 # aliases above.
+# The whole install, for `pgrx-pg-sys`'s build script. See the annotation in
+# `MODULE.bazel` for why `gen_dir` and `pg_config` alone are not enough.
+alias(
+    name = "pg17_install",
+    actual = "@postgresql_17//:postgresql",
+)
+
+alias(
+    name = "pg18_install",
+    actual = "@postgresql_18//:postgresql",
+)
+
 alias(
     name = "pg17_gen_dir",
     actual = "@postgresql_17//:gen_dir",

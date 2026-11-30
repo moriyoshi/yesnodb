@@ -40,9 +40,9 @@ FROM eclipse-temurin:21-jdk-jammy AS java
 
 FROM debian:bookworm-slim AS winterbaume
 ARG TARGETARCH
-ARG WINTERBAUME_VERSION=0.2.6
-ARG WINTERBAUME_SHA256_AMD64=3977259621a4b7b23619fa5d03f9755c00ed4794aa51db997369347b2f258ece
-ARG WINTERBAUME_SHA256_ARM64=38b10b7ddb178ae4939b83e93ee99d676006ec5a7a08fa04934e5e38724cc5f1
+ARG WINTERBAUME_VERSION=0.2.11
+ARG WINTERBAUME_SHA256_AMD64=a03d93d59b945d750302074e44de8c8026a84556ac307acfaaff3e02d9e21a7e
+ARG WINTERBAUME_SHA256_ARM64=a97511fc9275925357a61db229d4acf939ea172bbf37c656f0ec52316ae773c1
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates curl xz-utils && \
     rm -rf /var/lib/apt/lists/* && \

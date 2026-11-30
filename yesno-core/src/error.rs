@@ -170,6 +170,26 @@ pub enum CodecError {
     )]
     ShardAddressSpaceExhausted { want: u64, cap: u64 },
 
+    /// Every reader slot is taken, so no snapshot can be granted now.
+    ///
+    /// **Overload, not a broken invariant**, and the difference is the whole
+    /// reason this is not [`Invariant`](Self::Invariant): it clears as readers
+    /// finish, so a caller may back off and retry, and a transport should say
+    /// so rather than report an engine fault. It was an `Invariant` until
+    /// 2026-11-30, and reached gRPC as `Internal`, where a client could only
+    /// tell it apart by matching the message. `which` names the registry: the
+    /// in-process slot table or the shared file other processes register in.
+    #[error("{which} is full: every reader slot is taken. Retry once a reader finishes.")]
+    ReaderRegistryFull { which: &'static str },
+    /// The commit ring has no free entry, so a commit cannot be given a
+    /// version now.
+    ///
+    /// Overload, like [`ReaderRegistryFull`](Self::ReaderRegistryFull), and
+    /// **refused before anything is applied**, so retrying the same commit is
+    /// safe. Reported as `Internal` until 2026-11-30.
+    #[error("the commit ring is full: too many commits are in flight. Retry.")]
+    CommitRingFull,
+
     #[error("structural invariant violated: {0}")]
     Invariant(&'static str),
     /// A shard file belongs to a different database.

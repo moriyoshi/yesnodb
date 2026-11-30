@@ -44,6 +44,10 @@ pub const OWNS: &[&str] = &[
     "fs_archive_wait",
     "fs_archive_stop",
     "fs_archive_restore",
+    "fs_archive_objects",
+    "fs_archive_swept",
+    "fs_archive_windows",
+    "fs_archive_fence",
     "fs_crash_server",
     "fs_restart_server",
     "fs_snapshot_wait",
@@ -482,6 +486,138 @@ fn provision_s3_bucket(port: u16) -> Result<(), String> {
     }
 }
 
+/// One S3 request to the fixture, returning the status and the decoded body.
+///
+/// Raw HTTP, like `provision_s3_bucket`: the fixture does not authenticate, and
+/// a client library would add nothing but a dependency to a harness that only
+/// needs to list keys and replace one object.
+fn s3_request(
+    port: u16,
+    method: &str,
+    target: &str,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>), String> {
+    let address = format!("127.0.0.1:{port}")
+        .parse()
+        .map_err(|error| format!("cannot parse Winterbaume address: {error}"))?;
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))
+        .map_err(|error| format!("cannot connect to Winterbaume: {error}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|error| format!("cannot set Winterbaume read timeout: {error}"))?;
+    let head = format!(
+        "{method} {target} HTTP/1.1\r\nHost: s3.amazonaws.com\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|()| stream.write_all(body))
+        .map_err(|error| format!("cannot send {method} {target} to Winterbaume: {error}"))?;
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .map_err(|error| format!("cannot read Winterbaume response: {error}"))?;
+    let split = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or("Winterbaume returned an invalid HTTP response")?;
+    let head = String::from_utf8_lossy(&response[..split]).to_ascii_lowercase();
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|status| status.parse().ok())
+        .ok_or_else(|| format!("Winterbaume returned an invalid status line: {head}"))?;
+    let payload = &response[split + 4..];
+    if !head.contains("transfer-encoding: chunked") {
+        return Ok((status, payload.to_vec()));
+    }
+    let mut decoded = Vec::new();
+    let mut rest = payload;
+    loop {
+        let line_end = rest
+            .windows(2)
+            .position(|window| window == b"\r\n")
+            .ok_or("Winterbaume sent a truncated chunked body")?;
+        let size = usize::from_str_radix(
+            String::from_utf8_lossy(&rest[..line_end])
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim(),
+            16,
+        )
+        .map_err(|error| format!("Winterbaume sent an invalid chunk size: {error}"))?;
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            return Ok((status, decoded));
+        }
+        if rest.len() < size + 2 {
+            return Err("Winterbaume sent a truncated chunk".into());
+        }
+        decoded.extend_from_slice(&rest[..size]);
+        rest = &rest[size + 2..];
+    }
+}
+
+fn percent_encode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| match byte {
+            b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'-' | b'_' | b'.' | b'~' => {
+                (byte as char).to_string()
+            }
+            other => format!("%{other:02X}"),
+        })
+        .collect()
+}
+
+/// Every key under `prefix`, with the prefix removed, following continuation
+/// tokens so a listing past one page is not silently truncated.
+fn s3_list(port: u16, prefix: &str) -> Result<Vec<String>, String> {
+    let tag = |body: &str, name: &str| -> Option<String> {
+        let open = format!("<{name}>");
+        let start = body.find(&open)? + open.len();
+        let end = body[start..].find(&format!("</{name}>"))? + start;
+        Some(body[start..end].to_owned())
+    };
+    let mut keys = Vec::new();
+    let mut token: Option<String> = None;
+    loop {
+        let mut target = format!("/{S3_BUCKET}?list-type=2&prefix={}", percent_encode(prefix));
+        if let Some(token) = &token {
+            target.push_str(&format!("&continuation-token={}", percent_encode(token)));
+        }
+        let (status, body) = s3_request(port, "GET", &target, &[])?;
+        let body = String::from_utf8_lossy(&body).into_owned();
+        if status != 200 {
+            return Err(format!(
+                "listing the archive returned HTTP {status}: {body}"
+            ));
+        }
+        let mut rest = body.as_str();
+        while let Some(start) = rest.find("<Key>") {
+            let after = &rest[start + 5..];
+            let end = after.find("</Key>").ok_or("a listed key was not closed")?;
+            keys.push(
+                after[..end]
+                    .strip_prefix(prefix)
+                    .unwrap_or(&after[..end])
+                    .to_owned(),
+            );
+            rest = &after[end + 6..];
+        }
+        if tag(&body, "IsTruncated").as_deref() != Some("true") {
+            keys.sort();
+            return Ok(keys);
+        }
+        token = Some(
+            tag(&body, "NextContinuationToken")
+                .ok_or("a truncated listing named no continuation token")?,
+        );
+    }
+}
+
 fn image_path(variable: &str, default: &str) -> PathBuf {
     std::env::var_os(variable).map_or_else(|| PathBuf::from(default), PathBuf::from)
 }
@@ -559,7 +695,18 @@ fn s3_environment(port: u16) -> String {
     )
 }
 
-fn archive_service(port: u16) -> String {
+/// Reclamation runs every two seconds when a window is configured, so a
+/// scenario waits seconds for a sweep rather than the hourly default.
+const RETENTION_INTERVAL_SECS: u64 = 2;
+
+fn archive_service(port: u16, retention_secs: usize) -> String {
+    let retention = if retention_secs == 0 {
+        String::new()
+    } else {
+        format!(
+            " --retention-window {retention_secs}s --retention-min-bases 1 --retention-interval-secs {RETENTION_INTERVAL_SECS}"
+        )
+    };
     format!(
         r#"[Unit]
 Description=yesno E2E archive sidecar
@@ -574,7 +721,7 @@ Environment=AWS_DEFAULT_REGION=us-east-1
 Environment=AWS_ALLOW_HTTP=true
 Environment=AWS_ENDPOINT=http://10.0.2.2:{port}
 Environment=AWS_VIRTUAL_HOSTED_STYLE_REQUEST=false
-ExecStart=/usr/local/bin/yesno-archive --endpoint unix:///run/yesno/control.sock --store s3://{S3_BUCKET}/{S3_PREFIX} --work-dir /var/lib/yesno-archive --snapshot-mode server --direct-snapshot-path
+ExecStart=/usr/local/bin/yesno-archive --endpoint unix:///run/yesno/control.sock --store s3://{S3_BUCKET}/{S3_PREFIX} --work-dir /var/lib/yesno-archive --snapshot-mode server --direct-snapshot-path{retention}
 Restart=no
 TimeoutStopSec=45
 "#
@@ -687,7 +834,7 @@ action = "allow"
     )
 }
 
-fn server_config(backend: Backend) -> String {
+fn server_config(backend: Backend, wal_cap: usize) -> Result<String, String> {
     let provider = match backend {
         Backend::Zfs => {
             "backend = \"zfs\"\nzfs_dataset = \"yesno-e2e\"\nallow_direct_path = true\nlease_ttl_secs = 300"
@@ -699,7 +846,27 @@ fn server_config(backend: Backend) -> String {
             "backend = \"lvm\"\nallow_direct_path = true\nlease_ttl_secs = 300\n\n[server.snapshot.lvm]\nsource_mount = \"/mnt/yesno/data\"\nvolume_group = \"yesno-e2e\"\nlogical_volume = \"data\"\nmount_dir = \"/mnt/yesno/snapshots\"\nfilesystem = \"ext4\"\nsnapshot_size_gib = 1\noperation_timeout_secs = 30"
         }
     };
-    make_server_config(backend.data_dir(), "/var/lib/yesno-control", provider)
+    let config = make_server_config(backend.data_dir(), "/var/lib/yesno-control", provider);
+    if wal_cap == 0 {
+        return Ok(config);
+    }
+    // A hard WAL cap is what lets a scenario force a second base generation
+    // the way production does: commit past the cap while the sidecar is down,
+    // so its reconnect cannot bridge the gap and must re-root. Refused rather
+    // than skipped when the anchor line is missing, because a cap that is
+    // silently not applied shows up only as a second base that never comes.
+    const ANCHOR: &str = "interval_secs = 3600\n";
+    if !config.contains(ANCHOR) {
+        return Err(format!(
+            "cannot apply wal_cap: the server configuration has no `{}` line",
+            ANCHOR.trim_end()
+        ));
+    }
+    Ok(config.replacen(
+        ANCHOR,
+        &format!("{ANCHOR}wal_bytes = {wal_cap}\nmax_wal_bytes = {wal_cap}\n"),
+        1,
+    ))
 }
 
 fn restored_server_config(backend: Backend) -> String {
@@ -738,6 +905,7 @@ impl FilesystemState {
         root: &Path,
         backend: Backend,
         isolate_mounts: bool,
+        wal_cap: usize,
     ) -> Result<(), String> {
         if isolate_mounts && backend != Backend::Lvm {
             // ZFS materializes through a kernel automount the daemon triggers
@@ -881,7 +1049,7 @@ impl FilesystemState {
             "useradd --system --no-create-home --shell /usr/sbin/nologin {DAEMON_USER} && install -d -m 0755 -o {DAEMON_USER} -g {DAEMON_USER} /run/yesno /var/lib/yesno-control /var/lib/yesno-restored-control"
         ))?;
         self.vm_mut()?.command(&backend.delegation())?;
-        let config = shell_quote(&server_config(backend));
+        let config = shell_quote(&server_config(backend, wal_cap)?);
         self.vm_mut()?.command(&format!(
             "install -d -m 0755 /etc/yesno && printf %s {config} > /etc/yesno/yesnod.toml"
         ))?;
@@ -1102,7 +1270,7 @@ impl FilesystemState {
             .collect()
     }
 
-    fn start_archive(&mut self, root: &Path) -> Result<(), String> {
+    fn start_archive(&mut self, root: &Path, retention_secs: usize) -> Result<(), String> {
         if self.archive_running {
             return Err("yesno-archive is already running".into());
         }
@@ -1111,7 +1279,7 @@ impl FilesystemState {
             self.s3 = Some(S3Fixture::start(root, backend)?);
         }
         let port = self.s3.as_ref().expect("S3 fixture was installed").port;
-        let service = shell_quote(&archive_service(port));
+        let service = shell_quote(&archive_service(port, retention_secs));
         self.vm_mut()?.command(&format!(
             "install -d -m 0755 /var/lib/yesno-archive && printf %s {service} > /etc/systemd/system/yesno-archive-e2e.service && systemctl daemon-reload && systemctl reset-failed yesno-archive-e2e.service >/dev/null 2>&1 || true"
         ))?;
@@ -1224,7 +1392,125 @@ impl FilesystemState {
         Ok(())
     }
 
-    fn restore_archive(&mut self) -> Result<RestoreStats, String> {
+    /// Every object under the archive prefix, listed through the S3 endpoint
+    /// and named relative to the prefix, so a count measures the store and not
+    /// anything the sidecar reports about itself.
+    fn archive_objects(&self) -> Result<Vec<String>, String> {
+        let port = self
+            .s3
+            .as_ref()
+            .ok_or("Winterbaume has not been started")?
+            .port;
+        s3_list(port, &format!("{S3_PREFIX}/"))
+    }
+
+    /// Wait until the archive holds fewer than `before` objects. This is the
+    /// proof that reclamation reached the store, and it fails if nothing is
+    /// ever deleted.
+    fn wait_swept(&mut self, before: usize, timeout: Duration) -> Result<Vec<String>, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let objects = self.archive_objects()?;
+            if objects.len() < before {
+                return Ok(objects);
+            }
+            if self.archive_running
+                && self
+                    .vm_mut()?
+                    .command("systemctl is-active --quiet yesno-archive-e2e.service")
+                    .is_err()
+            {
+                self.archive_running = false;
+                return Err(format!(
+                    "yesno-archive stopped before it reclaimed anything\n{}",
+                    self.archive_diagnostics()
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "archive still holds {} objects, expected fewer than {before}, after {timeout:?}\n{}",
+                    objects.len(),
+                    self.archive_diagnostics()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    /// Replace the writer lease out from under the running sidecar with an
+    /// unconditional PUT, which is how another writer's takeover looks to it:
+    /// its stored version no longer matches, so its next conditional renewal
+    /// is refused. The lease written is already expired, so a sidecar started
+    /// afterwards takes it over by compare-and-swap instead of waiting.
+    fn fence_archive(&mut self) -> Result<(), String> {
+        let port = self
+            .s3
+            .as_ref()
+            .ok_or("Winterbaume has not been started")?
+            .port;
+        let lease = yesno_server_utils::archive::pb::ArchiveWriterLease {
+            schema_version: yesno_server_utils::archive::SCHEMA_VERSION,
+            owner_id: vec![0xfe; 16],
+            expires_unix_millis: 0,
+        };
+        // `writer.pb` is the archive crate's private name for the lease object.
+        let (status, _) = s3_request(
+            port,
+            "PUT",
+            &format!("/{S3_BUCKET}/{S3_PREFIX}/writer.pb"),
+            &lease.encode_to_vec(),
+        )?;
+        if status == 200 {
+            Ok(())
+        } else {
+            Err(format!("replacing the writer lease returned HTTP {status}"))
+        }
+    }
+
+    /// The recovery windows the archive offers, read by the shipped
+    /// `yesnoctl restore --inspect` from inside the guest.
+    fn archive_windows(&mut self) -> Result<Vec<MontyObject>, String> {
+        let port = self
+            .s3
+            .as_ref()
+            .ok_or("Winterbaume has not been started")?
+            .port;
+        let output = self.vm_mut()?.command(&format!(
+            "{} yesnoctl restore --store s3://{S3_BUCKET}/{S3_PREFIX} --inspect",
+            s3_environment(port)
+        ))?;
+        output
+            .lines()
+            .filter(|line| line.starts_with("window:"))
+            .map(|line| {
+                let field = |name: &str| -> Result<&str, String> {
+                    let prefix = format!("{name}=");
+                    line.split_whitespace()
+                        .find_map(|token| token.strip_prefix(&prefix))
+                        .ok_or_else(|| format!("window line omitted {name}: {line}"))
+                };
+                let (checkpoint_time, end_time) = field("times")?
+                    .split_once("..")
+                    .ok_or_else(|| format!("window line has no time range: {line}"))?;
+                Ok(dict(vec![
+                    (
+                        "base_generation",
+                        int_obj(field("base")?.parse().map_err(|error| {
+                            format!("window line has an invalid base: {error}")
+                        })?),
+                    ),
+                    (
+                        "checkpoint_time",
+                        MontyObject::String(checkpoint_time.to_owned()),
+                    ),
+                    ("end_time", MontyObject::String(end_time.to_owned())),
+                    ("active", MontyObject::Bool(field("active")? == "true")),
+                ]))
+            })
+            .collect()
+    }
+
+    fn restore_archive(&mut self, at: Option<&str>) -> Result<RestoreStats, String> {
         if self.archive_running {
             return Err("stop yesno-archive before restoring its archive".into());
         }
@@ -1235,8 +1521,11 @@ impl FilesystemState {
             .ok_or("Winterbaume has not been started")?
             .port;
         self.vm_mut()?.stop_server()?;
+        let target_time = at.map_or_else(String::new, |at| {
+            format!(" --target-time {}", shell_quote(at))
+        });
         let output = self.vm_mut()?.command(&format!(
-            "{} yesnoctl restore --store s3://{S3_BUCKET}/{S3_PREFIX} --target {}",
+            "{} yesnoctl restore --store s3://{S3_BUCKET}/{S3_PREFIX} --target {}{target_time}",
             s3_environment(port),
             shell_quote(backend.restore_dir())
         ))?;
@@ -1317,11 +1606,12 @@ impl World {
         match verb {
             "fs_prepare" => {
                 a.exact(1)?;
-                a.kw_allowed(&["isolate_mounts"])?;
+                a.kw_allowed(&["isolate_mounts", "wal_cap"])?;
                 let isolate_mounts = a.kw_bool("isolate_mounts", false)?;
                 let backend = Backend::parse(a.str_at(0)?)?;
+                let wal_cap = a.kw_usize_min("wal_cap", 0, 1)?;
                 self.filesystems
-                    .prepare(&self.root, backend, isolate_mounts)
+                    .prepare(&self.root, backend, isolate_mounts, wal_cap)
                     .map_err(|error| fs_err(verb, error))?;
                 Ok(MontyObject::String(backend.name().to_owned()))
             }
@@ -1425,9 +1715,9 @@ impl World {
             }
             "fs_archive_start" => {
                 a.exact(0)?;
-                a.no_kwargs()?;
+                let retention_secs = a.kw_usize("retention_secs", 0)?;
                 self.filesystems
-                    .start_archive(&self.root)
+                    .start_archive(&self.root, retention_secs)
                     .map_err(|error| fs_err(verb, error))?;
                 Ok(MontyObject::String("winterbaume".to_owned()))
             }
@@ -1451,12 +1741,51 @@ impl World {
                 Ok(MontyObject::Bool(true))
             }
             "fs_archive_restore" => {
+                a.between(0, 1)?;
+                a.no_kwargs()?;
+                let at = a.opt_str(0)?;
+                self.filesystems
+                    .restore_archive(at.as_deref())
+                    .map(restore_stats_object)
+                    .map_err(|error| fs_err(verb, error))
+            }
+            "fs_archive_objects" => {
                 a.exact(0)?;
                 a.no_kwargs()?;
                 self.filesystems
-                    .restore_archive()
-                    .map(restore_stats_object)
+                    .archive_objects()
+                    .map(|keys| {
+                        MontyObject::List(keys.into_iter().map(MontyObject::String).collect())
+                    })
                     .map_err(|error| fs_err(verb, error))
+            }
+            "fs_archive_swept" => {
+                a.exact(2)?;
+                a.no_kwargs()?;
+                let before = a.usize_at(0)?;
+                let timeout = Duration::from_millis(a.u64(1)?);
+                self.filesystems
+                    .wait_swept(before, timeout)
+                    .map(|keys| {
+                        MontyObject::List(keys.into_iter().map(MontyObject::String).collect())
+                    })
+                    .map_err(|error| fs_err(verb, error))
+            }
+            "fs_archive_windows" => {
+                a.exact(0)?;
+                a.no_kwargs()?;
+                self.filesystems
+                    .archive_windows()
+                    .map(MontyObject::List)
+                    .map_err(|error| fs_err(verb, error))
+            }
+            "fs_archive_fence" => {
+                a.exact(0)?;
+                a.no_kwargs()?;
+                self.filesystems
+                    .fence_archive()
+                    .map_err(|error| fs_err(verb, error))?;
+                Ok(MontyObject::None)
             }
             "fs_crash_server" => {
                 a.exact(0)?;

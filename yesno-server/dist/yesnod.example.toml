@@ -24,6 +24,9 @@ shutdown_grace_secs = 30
 # Client traffic. Binding a non-loopback address with no TLS is refused unless
 # `--insecure` is passed; the refusal is deliberate and not a lint.
 listen = "127.0.0.1:50051"
+# How long a GetFlightInfo keeps its version open for the DoGet that follows.
+# Each lease holds a reader slot; leases are capped at half of db.max_readers.
+# ticket_lease_secs = 30
 
 [server.flight.tls]
 # cert = "/etc/yesno/tls/server.pem"

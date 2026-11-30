@@ -6311,3 +6311,296 @@ Two error lines in its output are deliberate:
 
 **Not verified:** the fixed step has not run on GitHub. The next Sunday run, or
 a `workflow_dispatch` with `run_deep`, is its test.
+
+## 2026-11-30 -- A TODO sweep: dependency fixes, S3 reclamation, and a latent pgrx build failure
+
+A `tackle-todos` sweep with sonnet subagents. Of 54 open entries, three were
+copies kept for provenance under entries already closed, but still marked open.
+They are now unmarked. Of the rest, three could be worked on this host without
+a design decision, special hardware or cloud. The maintainer chose two of them.
+The third, peer expression errors reported as engine faults, needs a public API
+decision and was not dispatched. The 14 TODO comments in `yesno-core` all point
+back at TODO.md entries and add no separate work. Each unit ran alone, because
+both trigger Bazel-built gates.
+
+**Dependency upgrades (`the-lockfiles-carry-61-known-vulnerabilities`, narrowed).**
+One subagent, then three follow-ups by hand. Every upgrade stayed within semver
+and went one package at a time with `cargo update -p ... --precise`. `get-size2`
+is still 0.10.1.
+- **The count:** on the same day's advisory database, osv-scanner v2.7.0 went
+  from 83 known vulnerabilities in 45 packages to 34 in 19. The database had
+  grown since 2026-11-07, which is why the starting number is not 61.
+- **The upgrades:** what moved is listed in the TODO entry.
+- **What did not move:**
+  - **Manifest pins:** `aws-sdk-ec2` and `aws-sdk-ecs` are pinned with `=` in
+    their manifests, which is a decision this sweep did not make.
+  - **Major jumps:** the major or 0.x-minor jumps were left out of scope.
+  - **No fix exists:** the unmaintained crates, and the advisories with no
+    fixed version.
+- **Go:** `go.mod`'s `go` directive rose from 1.25 to 1.26. CI's `setup-go` reads
+  that file, so CI follows it.
+- **Verification:** the subagent's Go gate printed `(cached)`. It was rerun
+  with `GOFLAGS=-count=1`, interoperability step included, and passed.
+
+**The pgrx finding.** The second unit's agent could not build the E2E image.
+It bisected the failure to `yesno-pg/Cargo.lock` alone: a `git archive HEAD`
+copy built, and the same copy with only that file swapped in failed.
+- **Which change:** the one that mattered was mine, a follow-up bump of `url`
+  from 2.5.8 to 2.5.9.
+- **Why it matters:** `pgrx-pg-config` depends on `url`, so the bump changed the
+  inputs of `pgrx-pg-sys`'s build script. That forced a real bindgen run where
+  Bazel had been serving a cached one, and the real run cannot find the
+  PostgreSQL 17 server headers.
+- **The workaround:** with `url` back at 2.5.8 in `yesno-pg` only, the image
+  built and every image gate passed.
+- **What it suggests:** the PostgreSQL build may be unreproducible from a cold
+  cache. That is unverified and is now its own TODO entry,
+  `the-pgrx-bindgen-step-fails-when-its-build-script-reruns`.
+- **The lesson:** "the gate passed" said nothing about whether a pgrx rebuild
+  works. The first agent's `gate-pg` passed on a lock that had not yet touched
+  anything under `pgrx-pg-config`.
+
+**S3 reclamation (`archive-reclamation-conditional-store-coverage`, closed).**
+- **The scenario:** `e2e/filesystems/archive_reclaim.py`, with seven harness
+  additions in `yesno-e2e/src/filesystems.rs` and Winterbaume moved from 0.2.6
+  to 0.2.11. Both release sums were checked against a local `sha256sum`.
+- **What it asserts:** objects are counted through S3 before and after a sweep.
+  A sidecar fenced by an overwritten lease deletes nothing and exits
+  "fenced by another owner". A new sidecar takes the expired lease by
+  compare-and-swap and reclaims. A restore inside the window returns all the
+  data, and one at the reclaimed base's time fails loudly.
+- **Sabotage:** with the window widened to 86 400 s, the scenario failed at the
+  count, so the count is what catches a sweep that deletes nothing.
+- **The agent's runs:** it ran in a scratch image without the database
+  artifacts, because of the pgrx failure above. One of its two full runs had an
+  `lvm.py` failure at `fs_snapshot_wait(0)`, which is unrelated to S3. The
+  other passed 5 of 5.
+- **The gate:** rerun on the real image after the `url` fix, it passed 5 of 5.
+
+**Gates at the end:**
+- `gate.sh` passed, run by the second agent after the last edit it covers.
+- `gate-pg.sh`, `gate-mysql.sh` and `gate-filesystems.sh` (5 of 5) passed, rerun
+  by hand after the `url` revert.
+- The Go client gate passed fresh.
+- clippy, `cargo fmt --check` and `cargo check` of `yesno-c` passed.
+
+## 2026-11-30 -- The pgrx failure was a warm-cache defect, not a cold-cache one
+
+A correction to the entry above. It read the `url` breakage as "a cold cache
+cannot build PostgreSQL". Four image builds from one `git archive HEAD` copy
+showed the opposite. Each build differed from the last in one thing.
+
+| `yesno-pg` lock | Bazel disk cache | `pgrx-pg-sys` build script | Result |
+|---|---|---|---|
+| unchanged | none | run | pass |
+| `url` 2.5.9 | none | run | pass |
+| `url` 2.5.9 | warm, shared | rerun, PostgreSQL itself from cache | **fail**, "cannot find .../postgresql/include/server" |
+| `url` 2.5.9 | warm, shared | rerun, with the fix below | pass |
+
+The cold rows took the disk-cache variable out of the PostgreSQL step in a
+scratch Dockerfile, so the shared BuildKit cache was never pruned.
+
+**The mechanism.** The header of `third_party/postgresql/BUILD.bazel` already
+said that `pg_config` reports absolute execroot paths. Bazel writes into the
+execroot only what an action declares as input or output. The build script
+declared `gen_dir` and `pg_config`, but not the include directory.
+- **Locally built:** when PostgreSQL was built locally, its whole install sat
+  in the execroot anyway.
+- **From the disk cache:** only the declared files were materialized, and
+  bindgen's include path pointed at nothing.
+- **Why it hid:** it stayed hidden for as long as the build script's own result
+  was cached too. Anything that reran the script exposed it: the `url` bump did,
+  because `pgrx-pg-config` depends on `url`.
+- **`url` itself:** never the cause. `pgrx-pg-config` uses it only to parse
+  release download URLs.
+
+**The fix.** New aliases, `pg17_install` and `pg18_install`, name the full
+`configure_make` target. `MODULE.bazel` adds them to `pgrx-pg-sys`'s
+`build_script_data`, and the comment there carries the measurement.
+`yesno-pg/Cargo.lock` is back to `url` 2.5.9. With both in the real tree,
+`gate-pg`, `gate-mysql` and `gate-filesystems` (5 of 5) passed. Those gates hit
+the cached build-script result from the fixed copy's build, because none of the
+script's inputs differ between the two. So the proof that the fix works is the
+fourth row above, where the script really reran.
+
+**A second finding, not fixed.** Regenerating `MODULE.bazel.lock` for this
+change showed that the committed lock was already badly stale. It is missing
+four workspace crates, and every manifest hash differs. Bazel's default
+lockfile mode rewrites it silently in each container. That is now TODO
+`module-bazel-lock-is-stale-and-bazel-rewrites-it-silently`. This change
+leaves the lock as it was, equally stale and no worse.
+
+**Review of the S3 harness, same day.** The new `wal_cap` option added the cap
+to the guest's yesnod config by `replacen` on an `interval_secs = 3600` line.
+That would have done nothing, without a word, if the line ever changed. The
+scenario would still fail in that case, but only as a 180 s wait for a second
+base that never comes, with no hint why. `server_config` now returns an error
+naming the missing line. The rest of the harness read as sound:
+- the S3 listing follows continuation tokens;
+- chunked replies are decoded;
+- the lease file name `writer.pb` is hard-coded, but a rename would show up as
+  a sidecar that is never fenced, which the scenario asserts on.
+
+After the change, clippy and `cargo test -p yesno-e2e` (109 tests) passed, and
+so did `gate-filesystems` (5 of 5). Bazel's `fixture_host` does not compile
+`filesystems.rs`, so `gate-pg` and `gate-mysql` were not rerun.
+
+## 2026-11-30 -- Triage of five findings from an external load test
+
+The agent building `ultrafastreservation`, a seat-reservation benchmark of yesnod
+over Flight against PostgreSQL, MySQL and SQLite, reported five issues. Each was
+checked against the code here. No code was changed, and none was reproduced in
+this repository.
+
+1. **Ticket leases can wedge every read. Confirmed, high severity.** A lease
+   holds a `Snapshot` clone, and a clone shares its reader slot. Leases are swept
+   only in `hold()`, after the snapshot is taken. So once leases fill
+   `max_readers`, `snapshot()` fails before any sweep, and reads fail until
+   restart. That takes only about 137 new versions a second, each read once, for
+   30 s. TODO `ticket-leases-can-fill-the-reader-registry-and-wedge-every-read`.
+2. **A bare-key ticket is served from the header key. Confirmed.**
+   `windowed_source` ignores the key inside `SetExpr::Key`. It is harmless for
+   server-minted tickets, and silently wrong for one a client built. TODO
+   `a-bare-key-ticket-is-served-from-the-header-key-not-the-expression`.
+3. **The WAL is not preallocated.** The mechanism is confirmed, since nothing
+   preallocates. The reported 3.4x commit latency is not explained yet, and needs
+   a syscall count and a disk baseline before any change. TODO
+   `wal-appends-are-not-preallocated-so-each-sync-flushes-file-size`.
+4. **No conditional multi-key write.** Already recorded as `no-conditional-write`
+   since 2026-09-12. The benchmark's saga-and-compensation workaround is now
+   recorded there as demand.
+5. **"commit ring is full" reaches gRPC as `Internal`. Confirmed.** It is the same
+   `CodecError::Invariant` overloading as
+   `a-peers-invalid-expression-is-reported-as-an-engine-fault`, which now also
+   names overload. "snapshot registry is full" takes the same path.
+
+**Suggested order:**
+- **First, (1):** it is a remote, load-triggered outage with no recovery short of
+  a restart, and the fix is local to `yesno-flight`.
+- **Then (2) and (5):** both are small.
+- **(3):** needs measurement first.
+- **(4):** a protocol decision.
+
+## 2026-11-30 -- Three of the external findings fixed, one measured
+
+Following the triage above, each fix was reproduced first.
+
+**(1) The lease wedge.** A new test gives the database 4 reader slots and
+leases eight versions, then reads at version 0 after the leases expire. On the
+old code it failed at the fifth `GetFlightInfo` with "snapshot registry is
+full". The fix has three parts:
+- **Every snapshot goes through one helper.** All six snapshot calls in the
+  Flight service, `DoGet`, `ListFlights` and the `contains` action included, go
+  through `open_with_room`. When the registry is full, it releases expired
+  leases, or else the oldest live one, and retries until no lease is left.
+  Releasing a live lease is safe: its `DoGet` reopens the version by number.
+- **Leases are capped.** `hold()` keeps leases to half of `Db::max_readers()`, so
+  they cannot starve the plugin channel or replication on the same database.
+- **The TTL is configurable.** It is now `server.flight.ticket_lease_secs`.
+
+The `DoGet` path mattered as well as `hold()`: a client that reads only through
+`DoGet`, as the external one ended up doing, would otherwise never trigger a
+sweep.
+
+**(2) The bare-key ticket.** A ticket whose header key disagrees with its
+bare-key expression is refused with `InvalidArgument`. The expression is the
+authority, as the `do_get` comments already said, but the header key also labels
+every returned row, so silently preferring either would be wrong. The test was
+answered from key 0 before the fix.
+
+**(5) Overload.** Two new `CodecError` variants:
+- `ReaderRegistryFull { which }`, raised from both the in-process slot table and
+  the shared file registry;
+- `CommitRingFull`.
+
+Flight reports both as `RESOURCE_EXHAUSTED`, matching its other caps. The plugin
+channel reports them as `UNAVAILABLE`, its retryable code, which MySQL already
+labels "unavailable (retryable)". A unit test in each crate pins the mapping.
+The peer-expression half of `a-peers-invalid-expression-is-reported-as-an-engine-fault`
+is untouched.
+
+**(3) WAL preallocation: measured, not changed.** On ext4 NVMe, an extending
+4 KiB `fdatasync` costs 3.53 ms at p50 and an in-place one 1.10 ms. A
+single-insert commit costs 3.40 ms, and does exactly one `fdatasync`, confirmed
+by `wal_syncs` and by `strace`. The report's 3.7 ms against 1.1 ms is therefore
+the whole commit cost, not a part of it. The fix is held for a decision, for the
+reason recorded in the TODO entry: the writer equates the log's end with the
+file's length.
+
+**Gates.** `gate.sh`, `gate-pg.sh` and `gate-mysql.sh` passed, from a cold cache
+after the disk cleanup. `cargo clippy --workspace` passed, and
+`check-docs-selfcontained.py` passed after the `docs/operations/configuration.md`
+paragraph.
+
+## 2026-11-30 -- WAL preallocation: a commit costs one in-place sync
+
+The external benchmark's third finding, approved for a fix after the
+measurement in the entry above.
+
+**Which preallocation.** Four ways of giving a file its length before writing
+into it were timed on ext4 NVMe, 500 runs of 4 KiB writes, each followed by
+`fdatasync`:
+
+| How the file got its length | p50 |
+|---|---|
+| plain append (the old WAL) | 3.5 ms |
+| `fallocate --keep-size` | 3.6-3.9 ms |
+| sparse `set_len` | 3.5 ms |
+| size-changing `fallocate` | 3.7 ms |
+| real zeros, written and synced first | 1.1-1.2 ms |
+
+Only the last helps. Recording a new size, or the first write into an
+unwritten or sparse block, is a metadata change, and `fdatasync` has to
+journal it. So the writer writes zeros a chunk at a time (`PREALLOC_CHUNK`,
+4 MiB) and syncs them once. Commits then overwrite in place.
+
+**The file is now longer than the log, and three rules keep that invisible.**
+- **Open cuts at the last valid record.**
+  - Writeback can persist a later record while an earlier one is torn.
+  - A new record the size of the torn one then ends exactly where the intact
+    later one begins, at the offset its own header names, so a scan would
+    accept it.
+  - `a_reopen_cuts_a_torn_tail_so_a_later_record_cannot_return` reproduces
+    this. With the cut skipped and the old length trusted as already zeroed,
+    it failed with versions `[1, 4, 3]`; it expects `[1, 4]`.
+  - The writer also never trusts zeros it did not write: it zero-fills from
+    its own logical end. So the cut is the first of two guards.
+  - Recovery's cut is at or below the open cut, so recovery is unchanged.
+- **`rotate` trims before sealing.** A sealed generation's file length is what
+  the contiguity check and every reader take as its end, and it stays exact.
+- **Readers take the logical end.** The replication leader polls `log_bounds`
+  every 50 ms and reads by path, not through the `Db`. A padded end would make
+  every caught-up follower look behind, and send it down the branch that
+  rereads the whole retained log.
+  - **In-process readers** use a registry: each live `WalWriter` publishes
+    `( active_base, active_len )` under its canonical path.
+  - **The rotation window:** between rotation's rename and the publish, the
+    registry still names the old generation, so `catalog` uses it only when it
+    agrees with the directory listing. Otherwise it reads the file, which is
+    absent or empty in that window, exactly as before.
+  - **Readers with no live writer** scan frame by frame through a 1 MiB
+    buffer: base inspection, a follower's start-up, and restore.
+
+**Tests.**
+- **New:** three writer tests: the bounds, live and scanned; the torn-tail cut;
+  and rotation trimming.
+- **Changed:** six existing tests used a WAL file's size as its log length, and
+  now ask `log_bounds`:
+  - two writer tests;
+  - the routing test in `db::tests`;
+  - the torn-commit and LSN-restart tests in `durability.rs`;
+  - the epoch-fence half of the replica test.
+
+  Each asserts what it did before; only the proxy changed. One crash-window
+  writer test now trims before its hand-made rename, as `rotate` does.
+- **Suites:** the whole `yesno-core` suite passed, and so did 307
+  `yesno-server` and `yesno-server-utils` tests.
+- **Gates:** `gate.sh`, `gate-pg.sh`, `gate-mysql.sh` and `gate-filesystems.sh`
+  (5 of 5, including archive and restore against S3) passed.
+
+**After.** The same harness measured `Db::insert` at a p50 of 1.30-1.41 ms,
+p99 3.1-3.6 ms, against an in-place `fdatasync` of 1.30 ms on that run. It is
+still one sync per commit. Two costs come with it:
+- **Latency:** one zero-fill of 4 MiB plus a sync, inside the append that
+  crosses into a new chunk.
+- **Disk:** up to 4 MiB of zeros per shard's active file.

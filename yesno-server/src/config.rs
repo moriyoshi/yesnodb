@@ -127,6 +127,13 @@ impl TlsConfig {
 pub struct FlightConfig {
     pub listen: String,
     pub tls: TlsConfig,
+    /// How long a `GetFlightInfo` keeps its version open for the `DoGet` that
+    /// follows, in seconds. Each lease holds a reader slot, and the service
+    /// keeps leases to at most half of `db.max_readers`, so a longer lease
+    /// keeps tickets readable longer without being able to exhaust the
+    /// registry. `0` takes no leases: a `DoGet` then reopens its version and
+    /// is refused if a checkpoint has reclaimed it since.
+    pub ticket_lease_secs: u64,
 }
 
 /// What a principal may do on Flight. `Admin` contains `Writer` contains
@@ -287,6 +294,7 @@ impl Default for FlightConfig {
         FlightConfig {
             listen: "127.0.0.1:50051".into(),
             tls: TlsConfig::default(),
+            ticket_lease_secs: yesno_flight::YesnoFlightService::DEFAULT_TICKET_LEASE.as_secs(),
         }
     }
 }

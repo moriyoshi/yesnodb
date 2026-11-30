@@ -136,10 +136,21 @@ crate.annotation(
     # `$(execpath X)` requires X itself to be a declared prerequisite — naming
     # only the enclosing `:libclang_runtime` group fails with "label … in
     # $(location) expression is not a declared prerequisite of this rule".
+    #
+    # `:pg17_install` is what puts `include/server` in front of bindgen. That
+    # `pg_config` reports the install's absolute execroot paths, and Bazel only
+    # materializes what an action declares. When PostgreSQL's own build came
+    # from the disk cache, its headers were never written out, and a rerun of
+    # this build script failed with "cannot find .../postgresql/include/server".
+    # It passed only while the build script itself was cached too, or when
+    # PostgreSQL had been built locally. Measured 2026-11-30: a `url` bump in
+    # `yesno-pg/Cargo.lock` reran the script against a warm cache and failed,
+    # and the same tree built cold, or warm with this line, passed.
     build_script_data = [
         "@@//third_party/llvm:libclang",
         "@@//third_party/llvm:libclang_runtime",
         "@@//third_party/postgresql:pg17_gen_dir",
+        "@@//third_party/postgresql:pg17_install",
         "@@//third_party/postgresql:pg17_pg_config",
     ],
     build_script_env = {
@@ -160,6 +171,7 @@ crate.annotation(
         "@@//third_party/llvm:libclang",
         "@@//third_party/llvm:libclang_runtime",
         "@@//third_party/postgresql:pg18_gen_dir",
+        "@@//third_party/postgresql:pg18_install",
         "@@//third_party/postgresql:pg18_pg_config",
     ],
     build_script_env = {

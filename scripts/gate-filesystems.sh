@@ -24,4 +24,5 @@ docker run --rm \
     e2e/filesystems/zfs.py \
     e2e/filesystems/btrfs.py \
     e2e/filesystems/lvm.py \
-    e2e/filesystems/lvm_propagation.py
+    e2e/filesystems/lvm_propagation.py \
+    e2e/filesystems/archive_reclaim.py

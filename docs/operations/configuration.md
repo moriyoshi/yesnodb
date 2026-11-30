@@ -266,6 +266,16 @@ action = "allow"
 The shard count is creation-only. Once a directory has a manifest, its
 persisted routing map wins over configuration.
 
+Every Flight `GetFlightInfo` keeps the version it answered from open for the
+`DoGet` that follows, for `server.flight.ticket_lease_secs` (30 by default). Each
+open version holds one of `db.max_readers` reader slots. Leases are capped at
+half the slots and give way, oldest first, whenever a reader finds none free, so
+a burst of reads at new versions cannot shut out other readers. When a lease has
+given way, its `DoGet` reopens the version, which succeeds unless a checkpoint
+has reclaimed it since; the client then calls `GetFlightInfo` again. When every
+slot is genuinely in use, a read is refused with `RESOURCE_EXHAUSTED` and can be
+retried after a backoff. `ticket_lease_secs = 0` takes no leases at all.
+
 With no configured principals, a loopback-only server is deliberately open to
 local clients; `anonymous = "none"` starts to deny unauthenticated calls once
 at least one principal enables authentication. A non-loopback open bind is

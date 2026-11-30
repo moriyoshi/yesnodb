@@ -968,6 +968,26 @@ without moving surviving bytes. The first frame makes a non-empty generation
 self-describing; an empty active generation takes its base from the newest
 sealed end, or from `SuperBlock::wal_replay_lsn` when none remains.
 
+**The active file is zero-filled ahead of its log, so a file's length is not
+its log's end.** The writer writes real zeros `PREALLOC_CHUNK` ( 4 MiB ) at a
+time past the log and syncs them once, so a commit overwrites in place and its
+one `fdatasync` persists no size change. On ext4 NVMe that took a single-row
+commit from 3.4 ms to 1.3 ms at p50 ( 2026-11-30 ). Only real zeros do it:
+`fallocate --keep-size`, a sparse `set_len` and a size-changing `fallocate` all
+measured like a plain append, because the first write into a block still
+changes metadata. Three rules keep this invisible:
+
+- Past the logical end there are only zeros. `WalWriter::open` cuts the active
+  file at its last valid record, so a stale record from before a crash cannot
+  sit behind the zeros at the offset its header names and decode as live once
+  new records reach it. Recovery's own cut is at or below that point.
+- A sealed generation is exactly its log: `rotate` trims the zeros before the
+  rename, because sealed lengths are what the contiguity check reads.
+- Readers take the logical end, never a file length. `log_bounds` and
+  `read_log_range` ask the live writer in this process when there is one, which
+  covers the replication leader's poll, and otherwise scan to the first zero
+  header. Tests that measured growth by file size now ask `log_bounds`.
+
 Recovery truncation and checkpoint rollover are different operations.
 `truncate_to` removes an invalid suffix, even when it begins inside a sealed
 generation. A checkpoint seals the active generation and then reclaims complete

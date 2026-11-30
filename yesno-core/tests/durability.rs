@@ -2717,7 +2717,9 @@ fn a_multi_shard_commit_missing_one_participant_is_discarded_on_both() {
 
     // ---- the crash: shard 1's `ShardCommit` never reached the platter
     let log = dir.join("shard-0001.wal");
-    let len = std::fs::metadata(&log).unwrap().len();
+    // The log's end, not the file's: the file runs on in zeros written ahead
+    // of the log, and cutting one of those tears nothing.
+    let len = yesno_core::wal::log_bounds(&log, 0).unwrap().1;
     let cut = len - 1;
     std::fs::OpenOptions::new()
         .write(true)
@@ -2791,10 +2793,15 @@ fn a_shards_lsns_never_restart_across_checkpoints_or_reopens() {
         let bytes = std::fs::read(dir.join("shard-0000.wal")).ok()?;
         yesno_core::wal::Record::peek_lsn(&bytes)
     };
+    // The active generation's log length, not the file's, which runs on in
+    // zeros written ahead of the log.
     let log_len = || {
-        std::fs::metadata(dir.join("shard-0000.wal"))
-            .map(|m| m.len())
-            .unwrap_or(0)
+        let path = dir.join("shard-0000.wal");
+        if !path.exists() {
+            return 0;
+        }
+        let (_, end) = yesno_core::wal::log_bounds(&path, 0).unwrap();
+        first_lsn().map_or(0, |base| end - base)
     };
 
     let mut high_water = 0u64;
