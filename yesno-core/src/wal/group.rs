@@ -214,6 +214,26 @@ impl GroupCommit {
         self.sync_through(target)
     }
 
+    /// The LSN everything before which is known durable.
+    pub fn synced(&self) -> u64 {
+        self.state.lock().unwrap().synced
+    }
+
+    /// Whether everything through `target` is durable, or can no longer be:
+    /// a target recovery cut away is covered, exactly as in
+    /// [`Self::sync_through`], or a waiter would sync for ever.
+    pub fn covers(&self, target: u64) -> bool {
+        let st = self.state.lock().unwrap();
+        st.synced >= target || self.log.lock().unwrap().end_lsn() < target
+    }
+
+    /// The log's end, if anything before it is not yet durable.
+    fn unsynced_end(&self) -> Option<u64> {
+        let st = self.state.lock().unwrap();
+        let end = self.log.lock().unwrap().end_lsn();
+        (st.synced < end).then_some(end)
+    }
+
     /// The log itself, for the checkpointer and diagnostics.
     pub fn log(&self) -> std::sync::MutexGuard<'_, WalWriter> {
         self.log.lock().unwrap()
@@ -306,6 +326,198 @@ pub struct GenerationRoll {
     pub bytes_reclaimed: u64,
 }
 
+/// Durability rounds across every shard's log, carried out by the committers
+/// waiting on them.
+///
+/// # Why rounds and not one group per shard alone
+///
+/// Each shard's [`GroupCommit`] batches the commits *on that shard*, so with N
+/// shards the device sees N independent streams of `fdatasync`, each starting
+/// whenever its own leader happens to, and a multi-shard commit used to sync its
+/// participants one after another. A round lists every shard with unsynced
+/// records at one instant, and the waiting committers issue those syncs in one
+/// burst, which the block layer can merge into fewer device flushes. Commits
+/// that arrive during a round wait for it to close and batch into the next.
+///
+/// Measured 2026-11-30 on ext4 NVMe, 32 committers, half single-key commits and
+/// half four-key batches, 8 shards: 5 500 commits a second and a single-key
+/// p50 of 4.9 ms, p99 9.9 ms, before; 10 500, 3.1 ms and 5.0 ms with rounds.
+/// The count of syncs per commit did not change (0.43), so the gain is in what
+/// each sync costs. With 4 committers throughput is unchanged and four-key
+/// batches are faster (p50 4.5 to 3.7 ms), while single-key commits pay about
+/// 0.7 ms at p50 when they help with another shard's sync. A variant in which
+/// committers synced only their own shards measured exactly like no rounds:
+/// the burst, not the bookkeeping, is what helps.
+///
+/// # Who syncs what
+///
+/// Whoever is waiting, because this crate spawns no threads (see
+/// `crate::dispatch`), and a single leader syncing N shards would serialize N
+/// flushes. A committer takes its own shard's sync first, so one whose sync is
+/// still queued returns as soon as that is done, then helps with the rest.
+/// Every sync goes through that shard's own [`GroupCommit::sync_through`], so
+/// the per-shard rules (the epoch check and truncation) still hold.
+///
+/// A failed sync fails the round, and every waiter on that round gets the
+/// error rather than retrying a sync the kernel may since have marked clean.
+///
+/// With one shard there is nothing to align, and `WriteBatch::commit` calls the
+/// group directly: a round there only added a second lock and wake-up, measured
+/// at about 5% throughput and 1 ms of p99.
+#[derive(Default)]
+pub struct SyncRound {
+    state: Mutex<RoundState>,
+    woken: Condvar,
+}
+
+#[derive(Default)]
+struct RoundState {
+    open: bool,
+    /// Syncs of the open round not yet taken: a log's index and the end it
+    /// must reach. Reused across rounds, so a round allocates nothing.
+    jobs: Vec<(usize, u64)>,
+    /// Syncs taken and not yet finished.
+    running: usize,
+    /// Bumped as each round closes.
+    generation: u64,
+    /// The first error of the open round.
+    error: Option<crate::error::CodecError>,
+    /// The error the round numbered `.0` closed with.
+    failed: Option<(u64, crate::error::CodecError)>,
+}
+
+impl SyncRound {
+    /// Return once every `( log, target )` in `targets` is durable.
+    ///
+    /// `logs( i )` is the log with index `i`, for `i` in `0..n`.
+    pub fn sync_through<'a>(
+        &self,
+        n: usize,
+        logs: &dyn Fn(usize) -> &'a GroupCommit,
+        targets: &[(usize, u64)],
+    ) -> Result<()> {
+        loop {
+            if targets.iter().all(|&(i, t)| logs(i).covers(t)) {
+                return Ok(());
+            }
+            let mut st = self.state.lock().unwrap();
+            if !st.open {
+                st.jobs.clear();
+                for i in 0..n {
+                    if let Some(end) = logs(i).unsynced_end() {
+                        st.jobs.push((i, end));
+                    }
+                }
+                if st.jobs.is_empty() {
+                    // Synced by someone else since the check above.
+                    continue;
+                }
+                st.open = true;
+                st.error = None;
+            }
+            // Its own shard first, so a commit whose sync is still queued
+            // returns as soon as that one is done; otherwise help with the
+            // round, so its syncs are issued together.
+            let own = st
+                .jobs
+                .iter()
+                .position(|&(i, _)| targets.iter().any(|&(t, _)| t == i));
+            let job = match own {
+                Some(k) => Some(st.jobs.swap_remove(k)),
+                None => st.jobs.pop(),
+            };
+            if let Some((i, end)) = job {
+                st.running += 1;
+                drop(st);
+                let result = logs(i).sync_through(end);
+                let mut st = self.state.lock().unwrap();
+                st.running -= 1;
+                if let Err(e) = result {
+                    st.error.get_or_insert(e);
+                }
+                if st.jobs.is_empty() && st.running == 0 {
+                    st.open = false;
+                    let generation = st.generation;
+                    st.generation += 1;
+                    if let Some(e) = st.error.take() {
+                        st.failed = Some((generation, e.clone()));
+                        drop(st);
+                        self.woken.notify_all();
+                        return Err(e);
+                    }
+                    drop(st);
+                    self.woken.notify_all();
+                }
+                continue;
+            }
+            // Every sync of the open round is taken: wait for it to close.
+            let generation = st.generation;
+            while st.open && st.generation == generation {
+                st = self.woken.wait(st).unwrap();
+            }
+            if let Some((g, e)) = &st.failed {
+                if *g == generation && !targets.iter().all(|&(i, t)| logs(i).covers(t)) {
+                    return Err(e.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Holding a commit between appending to a log and waiting for it to be
+/// durable, so a test can arrange "these records are appended and not yet
+/// durable" at an exact moment. Test builds only.
+#[cfg(test)]
+pub(crate) mod test_hold {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Condvar, Mutex};
+
+    struct State {
+        held: Vec<PathBuf>,
+        waiting: Vec<PathBuf>,
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State {
+        held: Vec::new(),
+        waiting: Vec::new(),
+    });
+    static CHANGED: Condvar = Condvar::new();
+
+    /// Hold every commit to the log at `path`, after its append, until
+    /// [`release`].
+    pub(crate) fn hold(path: &Path) {
+        STATE.lock().unwrap().held.push(path.to_path_buf());
+    }
+
+    pub(crate) fn release(path: &Path) {
+        STATE.lock().unwrap().held.retain(|p| p != path);
+        CHANGED.notify_all();
+    }
+
+    /// Wait until a commit to the log at `path` is being held.
+    pub(crate) fn wait_until_waiting(path: &Path) {
+        let mut st = STATE.lock().unwrap();
+        while !st.waiting.iter().any(|p| p == path) {
+            st = CHANGED.wait(st).unwrap();
+        }
+    }
+
+    pub(crate) fn pause_if_held(path: &Path) {
+        let mut st = STATE.lock().unwrap();
+        if !st.held.iter().any(|p| p == path) {
+            return;
+        }
+        st.waiting.push(path.to_path_buf());
+        CHANGED.notify_all();
+        while st.held.iter().any(|p| p == path) {
+            st = CHANGED.wait(st).unwrap();
+        }
+        if let Some(k) = st.waiting.iter().position(|p| p == path) {
+            st.waiting.swap_remove(k);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,6 +537,78 @@ mod tests {
             let _ = crate::wal::remove_log_generations(&self.0);
             let _ = std::fs::remove_file(&self.0);
         }
+    }
+
+    /// Committers on several logs, each waiting through a [`SyncRound`] for a
+    /// random subset of them. Every target must be durable when its wait
+    /// returns, and no interleaving may leave a round open with nobody to close
+    /// it, which would hang this test rather than fail it.
+    #[test]
+    fn a_round_makes_every_waiters_targets_durable_across_logs() {
+        const LOGS: usize = 4;
+        let paths: Vec<_> = (0..LOGS).map(|i| tmp(&format!("round-{i}"))).collect();
+        let _cleanup: Vec<_> = paths.iter().cloned().map(Cleanup).collect();
+        let logs: Arc<Vec<GroupCommit>> = Arc::new(
+            paths
+                .iter()
+                .map(|p| GroupCommit::new(WalWriter::open(p, 0).unwrap()).unwrap())
+                .collect(),
+        );
+        let round = Arc::new(SyncRound::default());
+        let version = Arc::new(AtomicU64::new(1));
+        let threads: Vec<_> = (0..8u64)
+            .map(|t| {
+                let (logs, round, version) = (logs.clone(), round.clone(), version.clone());
+                std::thread::spawn(move || {
+                    let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ (t + 1);
+                    for _ in 0..150 {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        let v = version.fetch_add(1, Ordering::Relaxed);
+                        let mut targets = Vec::new();
+                        for i in 0..LOGS {
+                            if x >> i & 1 == 1 || (i == 0 && x & 0xf == 0) {
+                                let to = logs[i]
+                                    .append_with(|w| {
+                                        w.append(RecType::ChunkDelta, v, 0, vec![t as u8; 16])
+                                            .map(|_| ())
+                                    })
+                                    .unwrap();
+                                targets.push((i, to));
+                            }
+                        }
+                        round.sync_through(LOGS, &|i| &logs[i], &targets).unwrap();
+                        for &(i, to) in &targets {
+                            assert!(logs[i].covers(to), "log {i} not durable through {to}");
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+    }
+
+    /// A target recovery cut away is covered: the round must return rather
+    /// than open round after round for bytes that can never become durable.
+    #[test]
+    fn a_round_does_not_wait_for_a_target_that_was_cut_away() {
+        let p = tmp("round-cut");
+        let _c = Cleanup(p.clone());
+        let g = GroupCommit::new(WalWriter::open(&p, 0).unwrap()).unwrap();
+        let keep = g
+            .append_with(|w| w.append(RecType::ChunkDelta, 1, 0, vec![1; 8]).map(|_| ()))
+            .unwrap();
+        let lost = g
+            .append_with(|w| w.append(RecType::ChunkDelta, 2, 0, vec![2; 8]).map(|_| ()))
+            .unwrap();
+        g.truncate(keep).unwrap();
+        let logs = [g];
+        SyncRound::default()
+            .sync_through(1, &|i| &logs[i], &[(0, lost)])
+            .unwrap();
     }
 
     #[test]

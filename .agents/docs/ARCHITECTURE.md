@@ -163,6 +163,7 @@ yesno/
       allocation.rs             # allocation budgets asserted as tests
       events.rs                 # lifecycle ordering, correlation, panic isolation, unexpected drop
       bignum_oracle.rs          # arbitrary-precision arithmetic vs num-bigint; the OrdSet boundary
+      crash_acknowledged.rs     # a commit that returned Ok survives a crash taken mid-flight
       crash_matrix.rs           # M3 gate: torn superblocks, WAL truncation at every byte
       concurrency.rs            # the only multi-writer coverage: group commit, watermark
       invariants.rs             # I2-I7 asserted directly rather than assumed
@@ -988,6 +989,16 @@ changes metadata. Three rules keep this invisible:
   covers the replication leader's poll, and otherwise scan to the first zero
   header. Tests that measured growth by file size now ask `log_bounds`.
 
+**Commits on several shards sync in rounds** ( `wal::SyncRound` ). Each shard's
+`GroupCommit` batches only its own commits, so with N shards the device saw N
+unsynchronized `fdatasync` streams, and a multi-shard commit synced its
+participants one after another. A round lists every shard with unsynced records
+at one instant, and the committers waiting on it issue those syncs in one burst,
+each taking its own shard first, so the block layer can merge the flushes. This
+crate spawns no threads, so the parallelism is the waiting committers. With 32
+committers on 8 shards it doubled throughput and halved single-key p99
+( 2026-12-01 ). One shard bypasses the round.
+
 Recovery truncation and checkpoint rollover are different operations.
 `truncate_to` removes an invalid suffix, even when it begins inside a sealed
 generation. A checkpoint seals the active generation and then reclaims complete
@@ -1005,17 +1016,19 @@ bootstrap again — and gets it as a `FailedPrecondition` naming that.
 
 **Checkpointing needs no full-page writes.** Extents and index nodes are always written where no published root can reach them, so a half-written one is unreachable. The only in-place writes are the slab free bitmaps and slab table, both CRC-protected and both re-derivable by scanning the index — so a torn write there costs a rebuild, not data. That was aspirational until 2026-08-25: `fsck::rebuild` marked only the slots reached from *chunk* references, and index **nodes** occupy allocator slots too, so adopting its output would have marked every live node free and the allocator would have written chunk payloads over the tree. The rebuild now walks `Tree::node_ids` as well, which is what makes the sentence true and what `Db::open` relies on. The commit point is the superblock flip, which does not require the device to write a sector atomically.
 
-**Recovery is redo-only.** By I4 nothing from an unresolved commit version ever reaches the data file, so "undo" is just "don't redo". A commit version is committed iff every shard named in its `CommitIntent` has a CRC-valid `ShardCommit`. No acknowledged commit is ever discarded, because a commit is acked only after `visible >= cv`, which requires every version at or below it to have been resolved and fsynced.
+**Recovery is redo-only.** By I4 nothing from an unresolved commit version ever reaches the data file, so "undo" is just "don't redo". A commit version is committed iff every shard named in its `CommitIntent` has a CRC-valid `ShardCommit`. No acknowledged commit is ever discarded, because a commit is acked only after `visible >= cv`, which requires every version at or below it to have been resolved and fsynced. **Until 2026-12-01 that sentence was not true of the code**: `commit` returned before `visible` reached it. See the next section.
 
 ## MVCC — `mvcc.rs`, `db/`
 
-### Commit completion precedes visibility, and read-your-writes is explicit
+### A commit is acknowledged only once it is visible
 
-**A commit can be assigned, durable, and not yet readable.** `VersionOracle::advance` moves the watermark over a **consecutive prefix**, so a commit that resolves while an earlier one is still pending holds a version nothing can read. The window is bounded by one fsync.
+**A version can be assigned, durable, and not yet readable.** `VersionOracle::advance` moves the watermark over a **consecutive prefix**, so a commit that resolves while an earlier one is still pending holds a version nothing can read. The prefix rule is what makes a partially durable batch **invisible rather than half-visible**, and it is what lets the shard lock be released before the fsync, which is what makes group commit effective.
 
-That is a deliberate property, not a gap: the prefix rule is what makes a partially durable batch **invisible rather than half-visible**, and it is what allows the shard lock to be released before the fsync, which is what makes group commit effective.
+**`WriteBatch::commit` therefore waits for `visible` to reach its version before it returns** ( since 2026-12-01 ). Until then it returned as soon as its own version resolved, and this section called read-your-writes "a sequence a caller performs". That contradicted the recovery guarantee below: recovery keeps only the resolved prefix, so a commit returned above a still-pending version on another shard was discarded by a crash in between, which `a_commit_that_returned_ok_survives_a_crash_before_a_lower_version_is_durable` demonstrated. The wait is a condition variable `advance` notifies, and it cost 2% of throughput with one shard and up to about 20% with eight under 32 committers. Cross-shard sync rounds ( above ) keep that small by aligning the shards' fsyncs.
 
-**So read-your-writes is a sequence a caller performs, never an ambient guarantee**, and it has three parts: take the **acknowledged version** a write returns; `Db::wait_visible( version, timeout )` to wait the fsync window out; then read at **exactly** that version. Before `wait_visible` existed the API had no way to wait: `commit` returned a version whose own `snapshot_at` was refused, and that refusal was **indistinguishable from naming a version that will never exist** — the caller could not tell "too early" from "wrong".
+**Every way out of a commit must resolve its version**, or every later commit waits on it for ever. A `VersionGuard` aborts the version durably on an early `Err` return. On a panic it cannot ( the WAL's locks may be poisoned, and a second panic while unwinding aborts the process ), so it **fences** the handle at that version ( `CodecError::WritesFenced` ): it resolves the version in memory so waiters wake, commits above it report the fence instead of `Ok`, and new commits are refused until the database is reopened and recovery resolves the gap. A failed abort record fences the same way.
+
+**`Db::wait_visible` remains for versions this handle did not just commit**: one committed through another handle, or a leader's version a replica has not received yet. Before it existed a caller could not tell "too early" from "never assigned".
 
 The version request stays **exact** rather than becoming "at least this new". A coordinator fanning one query across endpoints depends on being given the version it asked for; a minimum-version form is a different request and needs its own wire variant rather than an overload of this one.
 
@@ -1597,6 +1610,7 @@ Each test file exists to catch a failure class the others structurally cannot. S
 - `allocation.rs` — a thread-local allocator asserts allocation-count and requested-byte budgets. Counters are thread-local rather than global on purpose, so the tests do not silently require `--test-threads=1`. This is the only layer that can see a *parallel implementation* being chosen wrongly, because both paths return the same answer: it is what caught `Snapshot::cardinality` materializing every container instead of reading `card_m1`, `Expr::open` folding an n-way OR pairwise instead of using the shared accumulator, and a bounded stream planning a whole key before filtering. Never raise a budget to accommodate a change — the budgets encode "does not scale with chunk count", not a measurement.
 - `durability.rs` — every read method against data that is genuinely on disk, oracle-checked. **Always reopens before reading**, because `checkpoint()` does not clear the memtable, so a read on the same `Db` instance is answered from memory and never reaches the store. That blind spot hid three separate bugs; this layer exists so it cannot hide a fourth.
 - `zero_copy_mvcc.rs` — a live reader holding a container that aliases the mmap, across checkpoints, reclamation, reopen, and the death of the `Db` itself. No other layer can reach this: `crash_matrix` restarts the process, `allocation` counts heap bytes these pages never occupy, and the `store::alloc` unit tests drive one allocator by hand. Every set here is deliberately larger than the 3-ordinal inline limit, and every assertion is on **contents** — cardinality comes from the index and stays correct even when the payload is gone.
+- `crash_acknowledged.rs` — **the only crash test taken while commits are in flight, and the only one that checks what callers were told.** Eight committers write single inserts and 3-key batches across four shards; at an instant chosen without regard to them, the acknowledged set is read, then each shard's durable end, and the image keeps each log only through that end. Every acknowledged batch must survive recovery and every attempted batch must be all or nothing. Added 2026-12-01 after a commit was found to return `Ok` above a still-pending version on another shard, which recovery then discarded: every other crash test built its image from a stopped database, and none connected `Ok` to survival. With the visibility wait removed from `commit` it fails within the first few of its 24 rounds.
 - `crash_matrix.rs` — the M3 gate: WAL truncation and corruption at **every byte offset**, superblock tears at every byte, and every multi-shard participation combination. Deterministic, not randomized — the watermark advance and the three-condition reclamation are where the real bugs are, and they need exhaustive rather than sampled coverage.
 - `concurrency.rs` — the only multi-writer coverage in the tree, and the only place several properties are *observable at all*: group commit cannot batch with one writer, and the WAL generation's rollover guard ( "the physical end still equals the checkpoint snapshot" ) is always true single-threaded. Stress, not a model checker — a pass means the interleavings that occurred were correct. Skipped by `scripts/valgrind.sh`, which serialises threads onto one core and so removes the interleavings being measured; AddressSanitizer is what covers it instead.
 - `invariants.rs` — I2 through I7 asserted directly rather than assumed. Every one was named in a module `//!` block and none was mentioned by any test until 2026-08-25. I2 in particular is checked by *reading the file back*: a pinned snapshot, a bounded walk of `allocated_bytes()` slab by slab, excluding bytes that were previously zero, so it fails on an in-place rewrite of published space rather than on ordinary growth.

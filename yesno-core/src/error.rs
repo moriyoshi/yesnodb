@@ -189,6 +189,22 @@ pub enum CodecError {
     /// safe. Reported as `Internal` until 2026-11-30.
     #[error("the commit ring is full: too many commits are in flight. Retry.")]
     CommitRingFull,
+    /// A commit at `version` could not be resolved durably, so this handle
+    /// refuses writes until the database is reopened.
+    ///
+    /// Recovery keeps only the consecutive prefix of resolved versions. A
+    /// version with neither a durable commit marker nor a durable abort is a gap
+    /// that recovery stops at, so every commit above it could be lost to a
+    /// crash. Rather than acknowledge any of them, the handle refuses: commits
+    /// above `version` that were waiting report this instead of `Ok`, and new
+    /// commits are refused. Reopening runs recovery, which resolves the gap.
+    /// Reached when a commit unwinds after its version was assigned, or when
+    /// writing an abort record fails.
+    #[error(
+        "the commit at version {version} could not be resolved durably; this database \
+         refuses writes until it is reopened"
+    )]
+    WritesFenced { version: u64 },
 
     #[error("structural invariant violated: {0}")]
     Invariant(&'static str),

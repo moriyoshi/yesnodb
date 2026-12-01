@@ -434,6 +434,12 @@ struct DbInner {
     /// Executor for a commit's per-shard work. Sequential unless the embedder
     /// supplied one; this crate never creates threads.
     dispatch: Dispatcher,
+    /// The cross-shard durability round every commit waits through; see
+    /// [`SyncRound`].
+    sync_round: crate::wal::SyncRound,
+    /// The lowest version that could not be resolved durably, or `u64::MAX`.
+    /// See [`CodecError::WritesFenced`].
+    write_fence: AtomicU64,
     oracle: VersionOracle,
     /// Live snapshot versions. Index into `readers`; `u64::MAX` means free.
     readers: Vec<AtomicU64>,
@@ -960,6 +966,8 @@ impl Db {
                 policy: opts.policy,
                 evacuate_per_checkpoint: opts.evacuate_per_checkpoint,
                 dispatch: opts.dispatch.clone(),
+                sync_round: Default::default(),
+                write_fence: AtomicU64::new(u64::MAX),
                 oracle: VersionOracle::new(opts.commit_ring.next_power_of_two()),
                 readers: (0..opts.max_readers)
                     .map(|_| AtomicU64::new(FREE))
@@ -1461,6 +1469,8 @@ impl Db {
                 policy: opts.policy,
                 evacuate_per_checkpoint: opts.evacuate_per_checkpoint,
                 dispatch: opts.dispatch.clone(),
+                sync_round: Default::default(),
+                write_fence: AtomicU64::new(u64::MAX),
                 oracle,
                 readers: (0..opts.max_readers)
                     .map(|_| AtomicU64::new(FREE))
@@ -1707,15 +1717,18 @@ impl Db {
     /// — it may still fail with `VersionReclaimed` if a checkpoint overtakes the
     /// caller, which is a different problem and not one waiting can fix.
     ///
-    /// This is the read-your-writes primitive: [`WriteBatch::commit`] returns a
-    /// version before that version is necessarily visible, because the watermark
-    /// advances over a consecutive prefix and an earlier commit may still be in
-    /// its fsync. Passing the returned version here closes that window.
+    /// Wait for a version this handle did not just commit to become readable:
+    /// one committed through another handle or process, or, on a replica, one
+    /// its leader assigned that has not arrived yet.
     ///
-    /// **`commit` deliberately does not do this for you.** Making it wait
-    /// would serialize every committer behind the slowest concurrent one, which
-    /// is exactly what releasing the shard guards before the fsync exists to
-    /// avoid. The cost belongs to the caller that needs recency.
+    /// **A version [`WriteBatch::commit`] returns needs no wait**, since
+    /// 2026-12-01. `commit` used to return as soon as its own version resolved,
+    /// and this docstring defended that as keeping committers from serializing
+    /// behind the slowest one. It was unsafe: recovery keeps only the consecutive
+    /// prefix of resolved versions, so a commit returned above a still-pending
+    /// version could be discarded by a crash in between. `commit` now waits for
+    /// `visible` itself, which cost 2% of throughput with one shard and up to
+    /// about 20% with eight under 32 committers (see `wal::SyncRound`).
     ///
     /// A timeout is not proof the version will never appear, and a version
     /// this database never assigned also reports a timeout — see
@@ -1770,11 +1783,13 @@ impl Db {
     /// this database will never assign". That is the *usual* cause and not the
     /// only one: `visible` advances over a consecutive prefix, so a commit that
     /// resolves while an earlier one is still pending holds a version that is
-    /// assigned and durable and momentarily unreadable — demonstrated by
-    /// `a_returned_commit_can_be_invisible_while_an_earlier_one_is_pending`,
-    /// which observed `commit` return v20 with `visible` at 18. A caller racing
-    /// its own commit should [`wait_visible`](Self::wait_visible) rather than
-    /// conclude the version does not exist.
+    /// assigned and durable and momentarily unreadable. `commit` no longer
+    /// returns such a version (it waits for `visible`; see
+    /// `a_returned_commit_is_visible_even_while_an_earlier_one_was_pending`),
+    /// but one committed through another handle, or not yet shipped to a
+    /// replica, can still be. A caller in that position should
+    /// [`wait_visible`](Self::wait_visible) rather than conclude the version
+    /// does not exist.
     ///
     /// [`VersionNotVisible`]: crate::error::CodecError::VersionNotVisible
     /// [`VersionReclaimed`]: crate::error::CodecError::VersionReclaimed
@@ -2669,15 +2684,48 @@ impl Db {
         for &s in participants {
             let shard = &self.inner.shards[s];
             if let Some(wal) = shard.wal.as_ref() {
-                let _ = match time {
+                let written = match time {
                     Some(t) => {
                         wal.append_marker_and_sync(RecType::Abort, version, self.term64(), t)
                     }
                     None => wal.append_and_sync(RecType::Abort, version, self.term64(), Vec::new()),
                 };
+                // An abort that is not durable leaves a gap recovery stops at,
+                // so nothing above it may be acknowledged. It used to be
+                // ignored. See `CodecError::WritesFenced`.
+                if written.is_err() {
+                    self.fence_writes(version);
+                }
             }
         }
         self.inner.oracle.abort(version);
+    }
+
+    /// Refuse every commit above `version`; see [`CodecError::WritesFenced`].
+    fn fence_writes(&self, version: Version) {
+        self.inner.write_fence.fetch_min(version, Ordering::AcqRel);
+    }
+
+    /// `Err` if a fence stands at or below `version`. `u64::MAX` asks whether
+    /// any fence stands at all, which is the check a new commit makes.
+    fn check_fence(&self, version: Version) -> Result<()> {
+        let fence = self.inner.write_fence.load(Ordering::Acquire);
+        if fence != u64::MAX && version >= fence {
+            return Err(CodecError::WritesFenced { version: fence });
+        }
+        Ok(())
+    }
+
+    /// Each shard's durable WAL end, as an LSN: everything before it has been
+    /// synced. Test support: a crash image keeps exactly these bytes of each
+    /// log, which is what a crash at that instant is guaranteed to leave.
+    #[doc(hidden)]
+    pub fn wal_durable_ends_for_test(&self) -> Vec<u64> {
+        self.inner
+            .shards
+            .iter()
+            .map(|s| s.wal.as_ref().map_or(0, |w| w.synced()))
+            .collect()
     }
 
     /// Checkpoints run so far. Test support: lets a durability test assert that
@@ -3756,6 +3804,35 @@ impl Op {
     }
 }
 
+/// Resolves a commit's version on any way out that did not resolve it.
+///
+/// An early `Err` return aborts it durably, as the commit's own error path
+/// does. A panic cannot: the WAL's locks may be poisoned, and a second panic
+/// while unwinding aborts the process. So it fences the database at the
+/// version, then resolves it in memory with poison-tolerant locks, so that
+/// commits waiting above it wake and report the fence instead of waiting for
+/// ever. See [`CodecError::WritesFenced`].
+struct VersionGuard<'a> {
+    db: &'a Db,
+    version: Version,
+    participants: &'a [usize],
+    armed: bool,
+}
+
+impl Drop for VersionGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if std::thread::panicking() {
+            self.db.fence_writes(self.version);
+            self.db.inner.oracle.abort(self.version);
+        } else {
+            self.db.abort_version(self.version, self.participants);
+        }
+    }
+}
+
 /// Outcome of a commit.
 #[derive(Debug, Clone, Copy)]
 pub struct Committed {
@@ -4139,6 +4216,7 @@ impl WriteBatch {
         if let Some(e) = self.err {
             return Err(e);
         }
+        self.handle.check_fence(u64::MAX)?;
         if self.ops.is_empty() {
             return Ok(Committed {
                 version: self.handle.inner.oracle.visible(),
@@ -4249,6 +4327,15 @@ impl WriteBatch {
             .oracle
             .begin(participants.len() as u32)
             .ok_or(CodecError::CommitRingFull)?;
+        // From here every way out must resolve `version`, or every later commit
+        // waits on it for ever. The two resolutions below disarm this; an early
+        // return or a panic in between is what it is for.
+        let mut assigned = VersionGuard {
+            db: &self.handle,
+            version,
+            participants: &participants,
+            armed: true,
+        };
 
         // Resolve, **outside every memtable lock**, the chunks this batch will
         // ask the store for.
@@ -4575,22 +4662,58 @@ impl WriteBatch {
             drop(guards);
 
             // Now make it durable, outside the locks — which is the whole reason
-            // `append` and `sync` are separate. This often costs nothing: a
-            // concurrent committer's leader fsync has already covered us.
-            for &s in &participants {
-                let shard = &self.handle.inner.shards[s];
-                if let Some(wal) = shard.wal.as_ref() {
-                    let target = targets
-                        .iter()
-                        .find(|(t, _)| *t == s)
-                        .map(|(_, l)| *l)
-                        .unwrap_or(0);
-                    wal.sync_through(target)?;
+            // `append` and `sync` are separate. Through one round across every
+            // shard rather than one sync per participant in turn: see
+            // `SyncRound`. This often costs nothing, because a round another
+            // committer opened has already covered us.
+            let shards = &self.handle.inner.shards;
+            #[cfg(test)]
+            for &(s, _) in &targets {
+                if let Some(wal) = shards[s].wal.as_ref() {
+                    let path = wal.log().path().to_path_buf();
+                    crate::wal::group::test_hold::pause_if_held(&path);
                 }
+            }
+            if let [(s, target)] = targets[..] {
+                if shards.len() == 1 {
+                    // One log, nothing to align: the round would only add a
+                    // second lock and a second wake-up, measured at about 5%
+                    // throughput and 1 ms of p99 with 32 committers.
+                    shards[s]
+                        .wal
+                        .as_ref()
+                        .expect("every shard of a logged database has a log")
+                        .sync_through(target)?;
+                } else {
+                    self.handle.inner.sync_round.sync_through(
+                        shards.len(),
+                        &|i| {
+                            shards[i]
+                                .wal
+                                .as_ref()
+                                .expect("every shard of a logged database has a log")
+                        },
+                        &targets,
+                    )?;
+                }
+            } else if !targets.is_empty() {
+                self.handle.inner.sync_round.sync_through(
+                    shards.len(),
+                    &|i| {
+                        shards[i]
+                            .wal
+                            .as_ref()
+                            .expect("every shard of a logged database has a log")
+                    },
+                    &targets,
+                )?;
+            }
+            for _ in &participants {
                 self.handle.inner.oracle.shard_durable(version);
             }
             Ok(())
         })();
+        assigned.armed = false;
 
         if let Err(e) = logged {
             self.handle.abort_version(version, &participants);
@@ -4612,6 +4735,16 @@ impl WriteBatch {
         // Enforce the checkpoint policy before returning. A writer that never
         // checkpoints must not be able to grow the memtable without bound, and
         // this is the only place every write passes through.
+        // Acknowledge only once every lower version is durable or aborted:
+        // recovery keeps the consecutive prefix of resolved versions, so a
+        // commit returned before a lower one on another shard was durable could
+        // be discarded by a crash in between, which
+        // `a_commit_that_returned_ok_survives_a_crash_before_a_lower_version_is_durable`
+        // demonstrated. Not needed with one shard, where versions become durable
+        // in order, but cheap there: measured at about 2% throughput.
+        self.handle.inner.oracle.wait_visible_blocking(version);
+        self.handle.check_fence(version)?;
+
         self.handle.enforce_policy()?;
 
         let committed = Committed {
@@ -6230,23 +6363,21 @@ mod tests {
         assert_eq!(s.max(12_345).unwrap(), None);
     }
 
-    /// **Is a returned commit guaranteed visible to the next read?**
+    /// **A returned commit is visible to the next read**, even when an earlier
+    /// version on another shard was still pending as it resolved.
     ///
-    /// `snapshot()` reads `oracle.visible()`, and `visible` advances by a
-    /// *prefix* rule over consecutive resolved versions. `commit` releases its
-    /// shard guards before the durability wait and returns as soon as its own
-    /// version is resolved — it never waits for `visible` to reach it. So a
-    /// commit that resolves while an *earlier* version is still `Pending`
-    /// returns a version the database will not yet show.
-    ///
-    /// This test exists to establish whether that window is **reachable**,
-    /// not how often. It is a race by construction: the two committers use
-    /// different shards so their fsyncs are independent, the slow one takes the
-    /// lower version, and the fast one is released only once the slow one has
-    /// taken its version. If the window is not reachable the loop simply never
-    /// observes it and the test says so.
+    /// `visible` advances over a consecutive prefix of resolved versions. Until
+    /// 2026-12-01 `commit` returned as soon as its own version resolved, and
+    /// this test was written to show the result: it observed `commit` return v20
+    /// with `visible` at 18, and called that deliberate. It was not safe: recovery
+    /// keeps only the resolved prefix, so a commit returned above a pending
+    /// version could be discarded by a crash in between
+    /// (`a_commit_that_returned_ok_survives_a_crash_before_a_lower_version_is_durable`).
+    /// `commit` now waits for `visible` to reach its version. The race below is
+    /// the same construction, and every attempt must now find the returned
+    /// version readable at once.
     #[test]
-    fn a_returned_commit_can_be_invisible_while_an_earlier_one_is_pending() {
+    fn a_returned_commit_is_visible_even_while_an_earlier_one_was_pending() {
         let dir = tmpdir("visible-lag");
         std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open_with(
@@ -6270,7 +6401,6 @@ mod tests {
         }
         assert!(fast_key != 0, "need two keys on different shards");
 
-        let mut observed = None;
         for attempt in 0..64u64 {
             let base = attempt * 1_000_000;
             // Big enough that the slow committer's append and fsync dominate.
@@ -6304,73 +6434,25 @@ mod tests {
             let mut fb = db.batch();
             fb.insert(fast_key, base);
             let fast = fb.commit().unwrap();
+            // Sampled at once, in the window in which the old `commit` returned
+            // ahead of `visible`.
             let visible_now = db.visible();
-            // Sampled here, in the same window, not after the join: once the
-            // earlier commit resolves, `visible` catches up and the read starts
-            // succeeding. An assertion taken afterwards would pass for the wrong
-            // reason and prove nothing.
-            let read_back = db.snapshot_at(fast.version).err();
-            // Also in the window, and the reason this test is the right home
-            // for it: the wait can only be shown to *do* anything at the one
-            // instant the thing it waits for has not happened. Outside this
-            // window `wait_visible` returns immediately and proves nothing.
-            let waited = read_back
-                .is_some()
-                .then(|| db.wait_visible(fast.version, std::time::Duration::from_secs(10)));
-            let waited_read = waited
-                .as_ref()
-                .map(|_| db.snapshot_at(fast.version).map(|s| s.version()));
+            let read_back = db.snapshot_at(fast.version).map(|s| s.version());
             let slow = slow.join().unwrap();
-
-            if fast.version > visible_now {
-                println!(
-                    "attempt {attempt}: commit returned v{} while visible was {} \
-                     (earlier pending commit held v{})",
-                    fast.version, visible_now, slow.version
-                );
-                observed = Some((
-                    fast.version,
-                    visible_now,
-                    slow.version,
-                    read_back,
-                    waited,
-                    waited_read,
-                ));
-                break;
-            }
+            assert!(
+                fast.version <= visible_now,
+                "attempt {attempt}: commit returned v{} while visible was {visible_now} \
+                 ( the earlier commit took v{} )",
+                fast.version,
+                slow.version
+            );
+            assert!(
+                matches!(read_back, Ok(v) if v == fast.version),
+                "attempt {attempt}: v{} was returned and could not be read at once: \
+                 {read_back:?}",
+                fast.version
+            );
         }
-
-        let (returned, visible_then, earlier, read_back, waited, waited_read) = observed.expect(
-            "never observed a committed version above `visible`; either the window \
-             was missed on every attempt or commit does wait for visibility",
-        );
-        assert!(
-            returned > visible_then,
-            "commit returned version {returned} while visible was {visible_then} \
-             ( the earlier, still-pending commit took version {earlier} )"
-        );
-        // The consequence a caller actually feels: the version `commit`
-        // just handed back cannot be read at the moment it was handed back.
-        assert!(
-            matches!(read_back, Some(CodecError::VersionNotVisible { .. })),
-            "expected reading back v{returned} to be refused as not-yet-visible, \
-             got {read_back:?}"
-        );
-
-        // And the remedy, measured at the same instant. `wait_visible` is the
-        // whole answer to the commit-visibility window: the window is real,
-        // bounded by one fsync, and a caller that needs recency can now close it
-        // without every other committer paying for it.
-        assert!(
-            matches!(waited, Some(Ok(()))),
-            "waiting for v{returned} — refused a moment earlier — should succeed, \
-             got {waited:?}"
-        );
-        assert!(
-            matches!(waited_read, Some(Ok(v)) if v == returned),
-            "after the wait, v{returned} must be readable at exactly that version, \
-             got {waited_read:?}"
-        );
     }
 
     /// The `Db` wrapper's two jobs beyond the oracle's: hand back `Ok` when the
@@ -7065,6 +7147,98 @@ mod tests {
         );
     }
 
+    /// **A commit that returned `Ok` must survive a crash.** Recovery keeps the
+    /// consecutive prefix of resolved versions and discards everything above
+    /// the first gap, and `wal::recover` argues that this never discards an
+    /// acknowledged commit because acknowledgement waits for `visible`. Here
+    /// commit A takes a version on shard 0 and is held after appending, before
+    /// it waits for durability; commit B takes the next version on shard 1,
+    /// syncs, and returns `Ok`. The crash image is
+    /// the directory as it is then, with shard 0's log cut back to what was
+    /// durable before A, which is what a crash may leave of bytes never synced.
+    #[test]
+    fn a_commit_that_returned_ok_survives_a_crash_before_a_lower_version_is_durable() {
+        let dir = tmpdir("ack-loss");
+        let opts = DbOptions {
+            shards: 2,
+            policy: crate::checkpoint::CheckpointPolicy {
+                dirty_bytes: usize::MAX,
+                max_dirty_bytes: usize::MAX,
+                wal_bytes: u64::MAX,
+                interval_secs: u64::MAX,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let db = Arc::new(Db::open_with(&dir, opts.clone()).unwrap());
+        let a = (0..10_000u64).find(|&k| db.shard_of(k) == 0).unwrap();
+        let b = (0..10_000u64).find(|&k| db.shard_of(k) == 1).unwrap();
+        // Warm both logs past their first zero-fill, durably.
+        db.insert(a, 1).unwrap();
+        db.insert(b, 1).unwrap();
+
+        let log0 = dir.join("shard-0000.wal");
+        let durable0 = crate::wal::log_bounds(&log0, 0).unwrap().1;
+        crate::wal::group::test_hold::hold(&log0);
+        let committer = {
+            let db = Arc::clone(&db);
+            std::thread::spawn(move || db.insert(a, 2).unwrap())
+        };
+        crate::wal::group::test_hold::wait_until_waiting(&log0);
+
+        // B, on the other shard, while A's records are not durable. It must not
+        // return before they are; if it does, the crash image below is what a
+        // crash at that instant leaves, and B must be in it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let second = {
+            let db = Arc::clone(&db);
+            std::thread::spawn(move || {
+                let mut batch = db.batch();
+                batch.insert(b, 2);
+                let committed = batch.commit().unwrap();
+                let _ = tx.send(committed.version);
+                committed
+            })
+        };
+        match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(version_b) => {
+                let image = tmpdir("ack-loss-image");
+                std::fs::create_dir_all(&*image).unwrap();
+                for entry in std::fs::read_dir(&*dir).unwrap() {
+                    let entry = entry.unwrap();
+                    if entry.file_type().unwrap().is_file() {
+                        std::fs::copy(entry.path(), image.join(entry.file_name())).unwrap();
+                    }
+                }
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(image.join("shard-0000.wal"))
+                    .unwrap()
+                    .set_len(durable0)
+                    .unwrap();
+                crate::wal::group::test_hold::release(&log0);
+                committer.join().unwrap();
+                second.join().unwrap();
+                drop(db);
+                let recovered = Db::open_with(&*image, opts).unwrap();
+                assert!(
+                    recovered.snapshot().unwrap().contains(b, 2).unwrap(),
+                    "version {version_b} returned Ok to its caller and was discarded by \
+                     recovery, because a lower version on the other shard was not yet \
+                     durable when it returned"
+                );
+            }
+            Err(_) => {
+                // B waited for A, which is the property. Let A finish and B with it.
+                crate::wal::group::test_hold::release(&log0);
+                committer.join().unwrap();
+                let committed = second.join().unwrap();
+                assert_eq!(committed.changed, 1, "B was not applied");
+                assert!(db.snapshot().unwrap().contains(b, 2).unwrap());
+            }
+        }
+    }
+
     fn tmpdir(name: &str) -> CleanDir {
         let mut p = std::env::temp_dir();
         p.push(format!("yesno-db-{}-{}", std::process::id(), name));
@@ -7442,6 +7616,111 @@ mod tests {
             ),
             "unexpected error: {err:?}"
         );
+    }
+
+    /// A commit that fails after its version was assigned must still resolve
+    /// it. Commits wait for every lower version before acknowledging, so an
+    /// assigned version left pending would hold every later commit for ever.
+    /// `VersionGuard` aborts it on the early return.
+    #[test]
+    fn a_commit_refused_after_its_version_was_assigned_does_not_stall_later_ones() {
+        use crate::dispatch::{Dispatch, Dispatcher};
+
+        struct LazyWhenWide;
+        impl Dispatch for LazyWhenWide {
+            fn run(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
+                let skip = usize::from(n > 1);
+                for i in 0..n - skip {
+                    f(i);
+                }
+            }
+        }
+
+        let dir = tmpdir("guard-early-return");
+        let db = Arc::new(
+            Db::open_with(
+                &dir,
+                DbOptions {
+                    shards: 4,
+                    dispatch: Dispatcher::new(LazyWhenWide),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let mut b = db.batch();
+        for k in 0..64u64 {
+            b.insert(k, k << 20);
+        }
+        b.commit().expect_err("a skipped task must fail the commit");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let later = {
+            let db = Arc::clone(&db);
+            std::thread::spawn(move || {
+                let _ = tx.send(db.insert(7, 1));
+            })
+        };
+        let outcome = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a later commit waited for ever on the refused commit's version");
+        assert!(outcome.unwrap(), "the later commit was not applied");
+        later.join().unwrap();
+    }
+
+    /// A commit that panics after its version was assigned fences the database:
+    /// it cannot write a durable abort while unwinding, so the version is a gap
+    /// recovery would stop at, and nothing above it may be acknowledged. Later
+    /// commits are refused rather than left waiting.
+    #[test]
+    fn a_commit_that_panics_after_its_version_was_assigned_fences_writes() {
+        use crate::dispatch::{Dispatch, Dispatcher};
+
+        struct PanicWhenWide;
+        impl Dispatch for PanicWhenWide {
+            fn run(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
+                assert!(n == 1, "an injected panic in a multi-shard commit");
+                f(0);
+            }
+        }
+
+        let dir = tmpdir("guard-panic");
+        let db = Arc::new(
+            Db::open_with(
+                &dir,
+                DbOptions {
+                    shards: 4,
+                    dispatch: Dispatcher::new(PanicWhenWide),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        db.insert(7, 1).unwrap();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut b = db.batch();
+            for k in 0..64u64 {
+                b.insert(k, k << 20);
+            }
+            let _ = b.commit();
+        }));
+        assert!(panicked.is_err(), "the injected panic did not happen");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let later = {
+            let db = Arc::clone(&db);
+            std::thread::spawn(move || {
+                let _ = tx.send(db.insert(7, 2));
+            })
+        };
+        let outcome = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a later commit waited for ever on the panicked commit's version");
+        assert!(
+            matches!(outcome, Err(CodecError::WritesFenced { .. })),
+            "a commit after the panic was not refused: {outcome:?}"
+        );
+        later.join().unwrap();
     }
 
     #[test]

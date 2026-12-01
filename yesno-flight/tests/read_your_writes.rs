@@ -2,11 +2,13 @@
 //!
 //! # The gap this closes
 //!
-//! `commit` returns a version as soon as *its own* version resolves, but the
-//! visible watermark advances over a **consecutive prefix**, so a commit that
-//! resolves while an earlier one is still inside its fsync holds a version the
-//! database will not yet show. On the library surface that was demonstrated by
-//! `a_returned_commit_can_be_invisible_while_an_earlier_one_is_pending`.
+//! `commit` used to return a version as soon as *its own* version resolved, but
+//! the visible watermark advances over a **consecutive prefix**, so a commit
+//! that resolved while an earlier one was still inside its fsync held a version
+//! the database would not yet show. Since 2026-12-01 `commit` waits for
+//! `visible` (see `a_returned_commit_is_visible_even_while_an_earlier_one_was_pending`,
+//! which inverted the library test that had demonstrated the window), so on a
+//! leader the window is closed; these tests still pin the wire surface.
 //!
 //! Over Flight it was worse than a window, because `do_put` returned a row count
 //! and **discarded the version entirely**. The engine knew it and the handler
@@ -109,10 +111,10 @@ async fn an_ingest_reports_the_version_its_rows_landed_at() {
 /// The condition under test is server-side and simple: `requested > visible`.
 /// The *cause* of it in production is the pending-prefix window — a commit that
 /// resolves while an earlier one is still in its fsync — and that cause is
-/// pinned at the library layer by
-/// `a_returned_commit_can_be_invisible_while_an_earlier_one_is_pending`, which
-/// reproduces it 8 runs out of 8 because it samples in the same thread,
-/// microseconds after the commit returns.
+/// was pinned at the library layer by a test that reproduced it 8 runs out of 8,
+/// sampling in the same thread microseconds after the commit returned. Since
+/// 2026-12-01 `commit` waits for `visible` and that test asserts the opposite
+/// (`a_returned_commit_is_visible_even_while_an_earlier_one_was_pending`).
 ///
 /// Reproducing that same *cause* across two network round trips did not work,
 /// and the numbers are worth keeping so nobody re-attempts it:

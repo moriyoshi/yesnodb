@@ -164,6 +164,9 @@ fn engine_status(e: CodecError) -> Status {
         e @ (CodecError::ReaderRegistryFull { .. } | CodecError::CommitRingFull) => {
             Status::resource_exhausted(format!("{e}"))
         }
+        // Not retryable against this process: it refuses writes until an
+        // operator restarts it, and `failed_precondition` says exactly that.
+        e @ CodecError::WritesFenced { .. } => Status::failed_precondition(format!("{e}")),
         other => Status::internal(format!("{other:?}")),
     }
 }
@@ -574,11 +577,13 @@ pub struct YesnoFlightService {
     /// How long `GetFlightInfo` will wait for a requested version to become
     /// readable before refusing.
     ///
-    /// This exists because `commit` returns a version that is not necessarily
-    /// visible yet: the watermark advances over a consecutive prefix, so a
-    /// commit that resolves while an earlier one is still in its fsync holds a
-    /// version the database will not yet show. A client that reads back its own
-    /// write hit that as an intermittent `VersionNotVisible`.
+    /// This existed because `commit` returned a version that was not
+    /// necessarily visible yet, and a client that read back its own write hit
+    /// that as an intermittent `VersionNotVisible`. Since 2026-12-01 `commit`
+    /// waits for `visible`, so a version this server's own commit returned is
+    /// readable at once. The wait still serves a version from somewhere else:
+    /// a follower behind its leader, or a coordinator's ticket from another
+    /// endpoint.
     ///
     /// Deliberately short. The window it closes is **one fsync**; a gap
     /// larger than that is replication lag or a version this database never

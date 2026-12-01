@@ -270,6 +270,7 @@ A change must land coverage in the layer that could structurally catch its failu
 | `rank` / `select` / `min` / `max` | `proptest_oracle.rs` mutual-inverse property |
 | Flight mixed writes or staged transactions | Ordered mixed-operation oracle plus separate-RPC commit and retry in `yesno-server/tests/write_transactions.rs`; absent or unknown commands must fail closed |
 | Plugin channel protocol or lifecycle | Real socket, separate-process peer, concurrent admission, and disconnect/rebootstrap coverage; include the operator gate when `spec.plugin` wiring changes |
+| The commit path, group commit, WAL syncing, recovery, or anything that decides when `commit` returns | `crash_acknowledged.rs` — a crash image taken **while commits are in flight**, checking that every acknowledged batch survives and every batch is all or nothing. `crash_matrix.rs` alone is not enough: its images come from a stopped database |
 | Deferred accelerator counting | CPU-result differential plus forced decline, flush error, and cancellation paths; measure the complete public terminal separately from the kernel |
 
 Additional rules:
@@ -281,6 +282,8 @@ Additional rules:
 - **Tests derived from the implementation can only confirm the implementation.** Write the coverage list from the *specification* — the plan, the module `//!` block, the option's stated contract — before reading back what the code does. A property that lives in no single function ( a visibility model, a lifetime, an ordering ) gets no slot in a checklist organized by function, and is exactly what this step exists to catch.
 
 - **A red→green transition from fixing a crash is not a verified test.** It has the same shape as sabotage-verification and satisfies the same instinct, while proving only that the code stopped aborting. If a fixture's first failure was a segfault, it has not yet been observed failing *for the reason it asserts*.
+
+- **A guarantee written in prose needs a test that would fail if it stopped being true, and that test must connect what the caller was told to what is observed afterwards.** `wal::recover` stated that no acknowledged commit is ever discarded "because a commit is acked only after `visible >= cv`"; `commit` did not wait for `visible`, and a test elsewhere asserted that it did not, calling it deliberate. Two documents and a test disagreed for months because every crash test checked recovery against itself, from images of a stopped database, and none checked it against the `Ok`s handed out before the crash. When a module's `//!` block says "this cannot happen because X", look for the test that would fail without X; if there is none, the claim is a hope. Found 2026-12-01; `crash_acknowledged.rs` is the test that was missing.
 
 - **Bugs cluster where there is no independent oracle.** This crate's strongest layers each have one — `roaring`, `BTreeSet`, `num-bigint`, Python's `set`, the brute-force lowering oracle. When a new area has none, say so explicitly and treat every claim about it as unverified rather than as covered. ( Recorded 2026-08-29, after three defects in the table access method — the one area built with no oracle at all — survived a green gate and a completion report. )
 

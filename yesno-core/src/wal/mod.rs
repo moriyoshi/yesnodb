@@ -13,7 +13,7 @@ pub mod record;
 pub mod recover;
 pub mod writer;
 
-pub use group::{GenerationRoll, GroupCommit};
+pub use group::{GenerationRoll, GroupCommit, SyncRound};
 pub use record::{RecType, Record, Scanner, HEADER};
 pub use recover::{plan, RecoveryPlan, ShardLog};
 pub use writer::{log_bounds, read_first_frame, read_log_range, remove_log_generations, WalWriter};

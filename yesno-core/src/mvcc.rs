@@ -117,6 +117,19 @@ struct Ring {
 
 /// Commit-version sequencer and visibility watermark.
 ///
+struct NotifyOnDrop<'a> {
+    oracle: &'a VersionOracle,
+    before: Version,
+}
+
+impl Drop for NotifyOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.oracle.visible.load(Ordering::Acquire) != self.before {
+            self.oracle.advanced.notify_all();
+        }
+    }
+}
+
 /// The slot ring is sized so that a commit cannot lap an unresolved one; if it
 /// ever would, [`VersionOracle::begin`] refuses rather than overwriting, because
 /// silently reusing a slot would make a pending commit look resolved.
@@ -125,6 +138,8 @@ pub struct VersionOracle {
     visible: AtomicU64,
     ring: Mutex<Ring>,
     ring_size: usize,
+    /// Notified, under `ring`, whenever `visible` advances.
+    advanced: std::sync::Condvar,
 }
 
 impl VersionOracle {
@@ -143,6 +158,7 @@ impl VersionOracle {
                 last_time: 0,
             }),
             ring_size,
+            advanced: std::sync::Condvar::new(),
         }
     }
 
@@ -177,7 +193,7 @@ impl VersionOracle {
     pub fn resume_at(&self, version: Version, time: Micros) {
         self.next.store(version + 1, Ordering::Release);
         self.visible.store(version, Ordering::Release);
-        let mut ring = self.ring.lock().unwrap();
+        let mut ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
         ring.last_time = ring.last_time.max(time);
     }
 
@@ -265,7 +281,7 @@ impl VersionOracle {
     /// and this module's header.
     pub fn begin(&self, shards: u32) -> Option<(Version, Micros)> {
         debug_assert!(shards > 0, "a commit must touch at least one shard");
-        let mut ring = self.ring.lock().unwrap();
+        let mut ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
         let v = self.next.load(Ordering::Acquire);
         let idx = (v as usize) % self.ring_size;
 
@@ -299,7 +315,10 @@ impl VersionOracle {
     /// The checkpointer persists this so the clock survives a restart whose WAL
     /// prefix has already been checkpointed away. See `SuperBlock::commit_clock`.
     pub fn commit_clock(&self) -> Micros {
-        self.ring.lock().unwrap().last_time
+        self.ring
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_time
     }
 
     /// The commit time assigned to `v`, while its slot is still live.
@@ -308,7 +327,7 @@ impl VersionOracle {
     /// assigned. The abort path calls this to stamp its `Abort` with the version's
     /// own time rather than the time of the abort.
     pub fn time_of(&self, v: Version) -> Option<Micros> {
-        let ring = self.ring.lock().unwrap();
+        let ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
         let slot = ring.slots[(v as usize) % self.ring_size];
         (slot.version == v && slot.state != SlotState::Empty).then_some(slot.time)
     }
@@ -318,7 +337,7 @@ impl VersionOracle {
     /// Returns `true` if this was the last one, resolving the version.
     pub fn shard_durable(&self, v: Version) -> bool {
         let resolved = {
-            let mut ring = self.ring.lock().unwrap();
+            let mut ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
             let idx = (v as usize) % self.ring_size;
             let slot = &mut ring.slots[idx];
             if slot.version != v || slot.state != SlotState::Pending {
@@ -345,7 +364,7 @@ impl VersionOracle {
     /// the next recovery.
     pub fn abort(&self, v: Version) {
         {
-            let mut ring = self.ring.lock().unwrap();
+            let mut ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
             let idx = (v as usize) % self.ring_size;
             let slot = &mut ring.slots[idx];
             if slot.version != v || slot.state != SlotState::Pending {
@@ -362,7 +381,12 @@ impl VersionOracle {
     /// follower ordering trivial, at the cost of head-of-line blocking behind a
     /// slow shard. Late assignment bounds that exposure to one fsync.
     fn advance(&self) {
-        let ring = self.ring.lock().unwrap();
+        let ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
+        let before = self.visible.load(Ordering::Acquire);
+        let _notify = NotifyOnDrop {
+            oracle: self,
+            before,
+        };
         loop {
             let cur = self.visible.load(Ordering::Acquire);
             let want = cur + 1;
@@ -383,8 +407,25 @@ impl VersionOracle {
         }
     }
 
+    /// Block until `visible >= version`, woken by `advance` rather than by
+    /// polling.
+    ///
+    /// What `WriteBatch::commit` waits on before it acknowledges: recovery
+    /// keeps only the consecutive prefix of resolved versions, so a commit is
+    /// safe to acknowledge only once every lower version is durable or aborted
+    /// as well. Checked under `ring`, which `advance` holds while it moves
+    /// `visible` and notifies, so no wake-up is lost. It returns only when every
+    /// lower version resolves, so the commit path must resolve every version it
+    /// assigns on every path out, which its `VersionGuard` does.
+    pub fn wait_visible_blocking(&self, version: Version) {
+        let mut ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
+        while self.visible.load(Ordering::Acquire) < version {
+            ring = self.advanced.wait(ring).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
     pub fn state_of(&self, v: Version) -> SlotState {
-        let ring = self.ring.lock().unwrap();
+        let ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
         let slot = ring.slots[(v as usize) % self.ring_size];
         if slot.version == v {
             slot.state
