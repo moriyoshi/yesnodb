@@ -6857,3 +6857,133 @@ still fails without the visibility wait, in round 3.
 
 **Gates.** `gate-pg.sh` and `gate-mysql.sh` passed; `gate.sh` passed on the
 rerun.
+
+## 2026-12-01 -- External verification of 3bd9cda
+
+The ultrafastreservation agent rebuilt its yesnod image at 3bd9cda and reran
+the reservation benchmark: onsale-spike, direct mode, 4 shards, 4 CPUs, 20 s
+of arrivals. Its own yesno conformance suite passes under `-race`, and every
+run verified 0 oversold, phantom, lost or stuck seats.
+
+**At 1 500 sessions/s/event,** two runs each:
+
+| | 547a0b2 | 76f41b1 | 3bd9cda |
+|---|---|---|---|
+| Seats sold | 70.1k | 53.0k / 52.5k | 72.7k / 72.1k |
+| Confirm p99 | 5.0 s | 19 s | 3.0 s |
+| Hold-pick p99 | 3.4 s | 14 s | 2.0 s |
+| Availability p99 | 1.7 s | 9.3 s | 1.0 s |
+| Hold-best p50 | 9.3 s | 27 s | 7.2 s |
+| Hold-best client timeouts | 1 885 | about 10.7k | 653 / 838 |
+| Wall time | 88 s | 76 s | 61 s |
+
+There were no retries in any run.
+
+**At 300 sessions/s/event,** 76f41b1's gains are kept. p50 hold-best is
+7.0 ms, hold-pick 4.5 ms and confirm 5.7 ms, against 547a0b2's 9.0, 5.3 and
+7.4 ms. Hold-best p99 fell from 28 ms to 16 ms.
+
+**Against the stock databases at overload,** yesno sells the most seats (73k,
+against PostgreSQL's 61k and MySQL's 21k). It also has the best confirm p99
+(3.0 s, against PostgreSQL's 24 s).
+
+At moderate load, PostgreSQL is still about twice as fast on holds and
+confirms. That is the only open finding, `no-conditional-write`: without a
+conditional multi-key write, each hold and confirm costs two commit rounds.
+
+So the overload regression (their item 7) is confirmed fixed. Their numbers
+agree with this host's reproduction in the entry before last.
+
+## 2026-12-01 -- Conditional batches and shard affinity
+
+The ultrafastreservation benchmark asked for three things, and they were built
+in one change. It found that yesno trails PostgreSQL on write latency at
+moderate load because a hold and a confirm cost two commit rounds each, and
+that a commit across three or four shards costs about 1.7x a single-shard one,
+or 2x at 64 workers with half the throughput.
+
+**Conditional operations.**
+- **The builders:** `WriteBatch::insert_if_absent`, `remove_if_present` and
+  `take_first_absent(key, lo, hi, n, also)`.
+- **When they are judged:** a conditional batch locks its participant shards
+  first, in the same ascending order as every commit. It judges each condition
+  against the state before the batch, as the latest memtable version over the
+  store, and resolves each take into inserts. Only then does it plan.
+- **On failure:** any failed row releases the locks and returns
+  `PreconditionFailed { rows }`, naming every failed row, before a version is
+  assigned. Nothing is applied and nothing waits on it.
+- **Takes:** a take skips ordinals that earlier rows of the batch insert under
+  its key, and fails its row when fewer than `n` are free.
+  - **Row order:** its inserts are interleaved at the take's row position by
+    reference, so row order holds and `Op` is never cloned.
+  - **Results:** `commit_outcome()` returns what each take chose.
+- **Ordinary batches:** they keep planning outside the locks.
+
+**Wire.**
+- **Operations:** 5 is insert-if-absent and 6 is remove-if-present, both point
+  rows. 7 is take-first-absent over the inclusive range `lo..=hi`.
+- **Take columns:** a take needs a `count` column and reads an optional,
+  nullable `also` column. Batches without takes keep the four-column schema.
+- **Failure:** `FAILED_PRECONDITION`, with the rows as little-endian `u32`s in
+  the `yesno-failed-rows-bin` trailer, and in the message.
+- **Take results:** they follow the acknowledgement's sixteen bytes, as row
+  (`u32`), count (`u32`) and ordinals. Batches without takes stay at sixteen
+  bytes, so old clients are unaffected.
+- **Capability:** the server advertises `FEATURE_CONDITIONAL_APPLY` (bit 3).
+  Older servers already refuse unknown operation codes.
+
+**Go client.**
+- `InsertIfAbsent`, `RemoveIfPresent`, `TakeFirstAbsent` and
+  `TakeFirstAbsentInto` build the rows; `Ack.Taken` maps a row to its
+  ordinals; failures come back as `*PreconditionError{Rows}`.
+- `decodeAck` now refuses a take of zero ordinals. That is why the old
+  24-byte width test changed: 24 bytes is now a well-formed length.
+
+**Shard affinity.** Routing is `map[vshard_of(key & route_mask)]`, through
+`Manifest::shard_of_key` at every routing site.
+- **Default:** the mask is all ones, which routes by the whole key, as before.
+- **Setting it:** `DbOptions::route_mask`, or yesnod's `db.shard_key_mask` as a
+  hex or decimal string. Like the shard count it is fixed at creation, and the
+  daemon warns when the config disagrees with the manifest.
+- **Format:** a masked manifest is written as v3, with the mask after the first
+  CRC and under a second CRC. An older binary therefore refuses it on the
+  version rather than misrouting keys. A default-mask manifest is still v2,
+  byte for byte.
+- **A test changed:** one manifest test used `FMT_MAJOR + 1` as its future
+  format; it now uses the first major that no build has written.
+
+**Tests.**
+- **`tests/conditional_writes.rs`:**
+  - **Failure:** applies nothing, and names every failed row across shards.
+  - **Success:** one commit across shards.
+  - **Takes:** the lowest free ordinals are chosen and mirrored, the batch's
+    own inserts are skipped, too-few-free fails, and a take crosses chunk
+    boundaries.
+  - **Races:** of 8 threads claiming the same 50 seats, exactly one wins, and
+    racing takes never hand out a seat twice (99 seats in 33 takes of 3).
+  - **Reopen:** takes and route masks survive a reopen, and the routing holds
+    when reopened with default options.
+  - **Sabotage:** with conditions ignored, the condition and race tests fail;
+    with the decoded mask dropped, the affinity test fails.
+- **Manifest unit tests:** the v2 default bytes are unchanged, the v3 mask
+  round-trips, and a damaged mask reads as a torn slot.
+- **Config:** a parse test for `db.shard_key_mask`.
+- **Go:** an integration test against the real yesnod, and an ack-decoding test.
+
+The Go gate passed. The three repository gates ran after this entry.
+
+**Addendum, the same day: a gate flake that predates this change.**
+`readers_are_correct_while_a_checkpoint_syncs` failed two gate runs out of
+three, with `the writer must have checkpointed repeatedly, got 5`. It ran its
+writer for a fixed 1.5 s and then asserted `c > 5` checkpoints.
+- **Not the change:** the same measurement on the pre-change engine and on the
+  changed one gave 12-18 and 17-18 checkpoints with the whole binary running,
+  and about 57 with the test alone.
+- **The cause is load:** the gate's run of that binary takes about 50 s against
+  22 s quietly, and that load drops the count to around 5.
+- **The fix:** the test now runs until it has done the work it asserts (more
+  than 10 checkpoints and 100 reader sweeps), with a 60 s deadline that only
+  guards against a wedged writer. Both assertions are unchanged.
+- **The same shape elsewhere:** a fixed-duration test with a non-vacuity floor
+  measures the machine as much as the code. Prefer "until the work is done,
+  with a deadline".

@@ -30,6 +30,12 @@ const (
 	OpInsertRange uint8 = 2
 	OpRemoveRange uint8 = 3
 	OpDeleteKey   uint8 = 4
+	// The conditional operations make the whole Apply conditional: if any of
+	// their rows does not hold, nothing is applied and Apply returns a
+	// *PreconditionError naming every failed row. Check FeatureConditionalApply.
+	OpInsertIfAbsent  uint8 = 5
+	OpRemoveIfPresent uint8 = 6
+	OpTakeFirstAbsent uint8 = 7
 )
 
 // Capability bits reported by ServerStats.Features.
@@ -45,6 +51,10 @@ const (
 	// InsertContainers or ContainerBatchBuilder; a server that predates the
 	// wire rejects the batch, because apply accepts only schemas it knows.
 	FeatureContainerPut uint64 = 1 << 2
+	// FeatureConditionalApply reports InsertIfAbsent, RemoveIfPresent and
+	// TakeFirstAbsent. A server without it refuses those rows as
+	// InvalidArgument, so it cannot misapply them.
+	FeatureConditionalApply uint64 = 1 << 3
 )
 
 // Mutation is one row of MutationsSchema.
@@ -57,6 +67,13 @@ type Mutation struct {
 	Lo  uint64
 	Hi  uint64
 	Op  uint8
+	// Count is how many ordinals a TakeFirstAbsent row claims. Zero for every
+	// other operation.
+	Count uint32
+	// Also is the second key a TakeFirstAbsent row inserts the same ordinals
+	// under, when HasAlso is set.
+	Also    uint64
+	HasAlso bool
 }
 
 // Insert adds one ordinal to a key.
@@ -84,6 +101,42 @@ func DeleteKey(key uint64) Mutation {
 	return Mutation{Key: key, Op: OpDeleteKey}
 }
 
+// InsertIfAbsent adds one ordinal only if it is absent. If it is present, the
+// whole Apply fails with a *PreconditionError and nothing is applied.
+//
+// Judged against the state before the Apply, under the locks its commit holds,
+// so two Applies claiming one ordinal cannot both succeed, across shards too.
+func InsertIfAbsent(key, ordinal uint64) Mutation {
+	return Mutation{Key: key, Lo: ordinal, Hi: ordinal, Op: OpInsertIfAbsent}
+}
+
+// RemoveIfPresent drops one ordinal only if it is present; otherwise the whole
+// Apply fails, as for InsertIfAbsent.
+func RemoveIfPresent(key, ordinal uint64) Mutation {
+	return Mutation{Key: key, Lo: ordinal, Hi: ordinal, Op: OpRemoveIfPresent}
+}
+
+// TakeFirstAbsent inserts under key the n lowest ordinals in the inclusive
+// range [lo, hi] that are absent from it. Ack.Taken reports which, by this
+// row's index. If fewer than n are free the whole Apply fails with a
+// *PreconditionError naming this row, and nothing is applied.
+//
+// An ordinal an earlier row of the same Apply inserts under key counts as
+// taken. n must be at least 1.
+func TakeFirstAbsent(key, lo, hi uint64, n uint32) Mutation {
+	return Mutation{Key: key, Lo: lo, Hi: hi, Op: OpTakeFirstAbsent, Count: n}
+}
+
+// TakeFirstAbsentInto is TakeFirstAbsent that also inserts the chosen
+// ordinals under a second key, also, in the same commit: a hold record, for
+// instance.
+func TakeFirstAbsentInto(key, lo, hi uint64, n uint32, also uint64) Mutation {
+	m := TakeFirstAbsent(key, lo, hi, n)
+	m.Also = also
+	m.HasAlso = true
+	return m
+}
+
 // Validate checks everything the server checks, so a malformed mutation fails
 // here rather than after a round trip and a partially staged transaction.
 func (m Mutation) Validate() error {
@@ -95,13 +148,17 @@ func (m Mutation) Validate() error {
 			return fmt.Errorf("delete of key %d carries bounds %d..=%d; it names no range", m.Key, m.Lo, m.Hi)
 		}
 		return nil
-	case OpInsert, OpRemove:
+	case OpInsert, OpRemove, OpInsertIfAbsent, OpRemoveIfPresent:
 		// A point operation is a range whose bounds are equal. Sending one
 		// with hi != lo is a transposed argument, not a range.
 		if m.Lo != m.Hi {
 			return fmt.Errorf("point operation on key %d has lo %d and hi %d; set hi == lo, or use the range operation", m.Key, m.Lo, m.Hi)
 		}
 	case OpInsertRange, OpRemoveRange:
+	case OpTakeFirstAbsent:
+		if m.Count == 0 {
+			return fmt.Errorf("take on key %d asks for no ordinals; n must be at least 1", m.Key)
+		}
 	default:
 		return fmt.Errorf("unknown mutation op %d", m.Op)
 	}
@@ -112,6 +169,20 @@ func (m Mutation) Validate() error {
 		return fmt.Errorf("range lower bound %d is above upper bound %d", m.Lo, m.Hi)
 	}
 	return nil
+}
+
+// conditionalMutationsSchema is MutationsSchema with the two columns a
+// TakeFirstAbsent row needs: count, and the nullable also. Used only when a
+// call carries a take, so every other Apply keeps the four-column schema.
+func conditionalMutationsSchema() *arrow.Schema {
+	return arrow.NewSchema([]arrow.Field{
+		{Name: "key", Type: arrow.PrimitiveTypes.Uint64, Nullable: false},
+		{Name: "lo", Type: arrow.PrimitiveTypes.Uint64, Nullable: false},
+		{Name: "hi", Type: arrow.PrimitiveTypes.Uint64, Nullable: false},
+		{Name: "op", Type: arrow.PrimitiveTypes.Uint8, Nullable: false},
+		{Name: "count", Type: arrow.PrimitiveTypes.Uint64, Nullable: false},
+		{Name: "also", Type: arrow.PrimitiveTypes.Uint64, Nullable: true},
+	}, nil)
 }
 
 // MutationsSchema returns the mixed-operation DoPut schema.

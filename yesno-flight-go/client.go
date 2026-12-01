@@ -18,9 +18,11 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -631,17 +633,67 @@ type Ack struct {
 	// Version is the database version at which those rows are present, or 0
 	// when the server reported none.
 	Version uint64
+	// Taken maps each TakeFirstAbsent row's index to the ordinals it chose,
+	// ascending. Nil when the Apply had no take.
+	Taken map[int][]uint64
 }
 
+// decodeAck reads 8 bytes (rows), 16 (rows and version), or 16 followed by
+// what each take chose: per take row, its index (uint32), how many (uint32),
+// then the ordinals (uint64 each), all little-endian.
 func decodeAck(metadata []byte) (Ack, error) {
-	if len(metadata) != 8 && len(metadata) != 16 {
-		return Ack{}, protocolErrorf("ingest", "acknowledgement has %d bytes, expected 8 or 16", len(metadata))
+	if len(metadata) != 8 && len(metadata) < 16 {
+		return Ack{}, protocolErrorf("ingest", "acknowledgement has %d bytes, expected 8 or at least 16", len(metadata))
 	}
 	ack := Ack{Rows: binary.LittleEndian.Uint64(metadata[:8])}
-	if len(metadata) == 16 {
+	if len(metadata) >= 16 {
 		ack.Version = binary.LittleEndian.Uint64(metadata[8:16])
 	}
+	rest := metadata[min(len(metadata), 16):]
+	for len(rest) > 0 {
+		if len(rest) < 8 {
+			return Ack{}, protocolErrorf("ingest", "acknowledgement ends inside a take header (%d bytes left)", len(rest))
+		}
+		row := int(binary.LittleEndian.Uint32(rest[:4]))
+		n := int(binary.LittleEndian.Uint32(rest[4:8]))
+		rest = rest[8:]
+		if n == 0 {
+			// A take needs at least one ordinal, so the server never sends an
+			// empty one; these bytes are not a take.
+			return Ack{}, protocolErrorf("ingest", "take on row %d reports no ordinals", row)
+		}
+		if len(rest) < n*8 {
+			return Ack{}, protocolErrorf("ingest", "take on row %d claims %d ordinals but %d bytes remain", row, n, len(rest))
+		}
+		ordinals := make([]uint64, n)
+		for i := range ordinals {
+			ordinals[i] = binary.LittleEndian.Uint64(rest[i*8:])
+		}
+		rest = rest[n*8:]
+		if ack.Taken == nil {
+			ack.Taken = make(map[int][]uint64)
+		}
+		ack.Taken[row] = ordinals
+	}
 	return ack, nil
+}
+
+// failedRows reads the server's yesno-failed-rows-bin trailer: little-endian
+// uint32 row indices, ascending.
+func failedRows(trailer metadata.MD) ([]int, bool) {
+	values := trailer.Get("yesno-failed-rows-bin")
+	if len(values) == 0 {
+		return nil, false
+	}
+	raw := []byte(values[0])
+	if len(raw)%4 != 0 {
+		return nil, false
+	}
+	rows := make([]int, 0, len(raw)/4)
+	for i := 0; i+4 <= len(raw); i += 4 {
+		rows = append(rows, int(binary.LittleEndian.Uint32(raw[i:])))
+	}
+	return rows, true
 }
 
 // WriteTxn names an open write transaction.
@@ -830,9 +882,21 @@ func (c *Client) AbortWrite(ctx context.Context, txn WriteTxn) error {
 	return err
 }
 
-func (c *Client) mutationRecord(mutations []Mutation) arrow.RecordBatch {
-	builder := array.NewRecordBuilder(c.allocator, MutationsSchema())
+func (c *Client) mutationRecord(schema *arrow.Schema, mutations []Mutation) arrow.RecordBatch {
+	builder := array.NewRecordBuilder(c.allocator, schema)
 	defer builder.Release()
+	if schema.NumFields() == 6 {
+		count := builder.Field(4).(*array.Uint64Builder)
+		also := builder.Field(5).(*array.Uint64Builder)
+		for _, m := range mutations {
+			count.Append(uint64(m.Count))
+			if m.HasAlso {
+				also.Append(m.Also)
+			} else {
+				also.AppendNull()
+			}
+		}
+	}
 	keys := builder.Field(0).(*array.Uint64Builder)
 	lo := builder.Field(1).(*array.Uint64Builder)
 	hi := builder.Field(2).(*array.Uint64Builder)
@@ -864,7 +928,14 @@ func (c *Client) putMutations(ctx context.Context, command string, mutations []M
 	if err != nil {
 		return Ack{}, err
 	}
-	writer := flight.NewRecordWriter(stream, ipc.WithSchema(MutationsSchema()), ipc.WithAllocator(c.allocator))
+	schema := MutationsSchema()
+	for _, m := range mutations {
+		if m.Op == OpTakeFirstAbsent {
+			schema = conditionalMutationsSchema()
+			break
+		}
+	}
+	writer := flight.NewRecordWriter(stream, ipc.WithSchema(schema), ipc.WithAllocator(c.allocator))
 	writer.SetFlightDescriptor(commandDescriptor([]byte(command)))
 	sent := uint64(0)
 	for start := 0; start < len(mutations); start += batchRows {
@@ -872,7 +943,7 @@ func (c *Client) putMutations(ctx context.Context, command string, mutations []M
 		if end > len(mutations) {
 			end = len(mutations)
 		}
-		record := c.mutationRecord(mutations[start:end])
+		record := c.mutationRecord(schema, mutations[start:end])
 		err := writer.Write(record)
 		record.Release()
 		if err != nil {
@@ -898,6 +969,11 @@ func (c *Client) putMutations(ctx context.Context, command string, mutations []M
 			break
 		}
 		if err != nil {
+			if status.Code(err) == codes.FailedPrecondition {
+				if rows, ok := failedRows(stream.Trailer()); ok {
+					return Ack{}, &PreconditionError{Rows: rows}
+				}
+			}
 			return Ack{}, err
 		}
 		ack, err := decodeAck(result.AppMetadata)

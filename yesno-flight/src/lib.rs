@@ -164,6 +164,25 @@ fn engine_status(e: CodecError) -> Status {
         e @ (CodecError::ReaderRegistryFull { .. } | CodecError::CommitRingFull) => {
             Status::resource_exhausted(format!("{e}"))
         }
+        // Every failed row, in the message and as a binary trailer a client
+        // can read without parsing text. Nothing was applied, so the caller
+        // can change the rows that failed and send the batch again.
+        CodecError::PreconditionFailed { rows } => {
+            let message = format!(
+                "{} conditional row(s) did not hold, so nothing was applied: rows {rows:?}",
+                rows.len()
+            );
+            let mut bytes = Vec::with_capacity(rows.len() * 4);
+            for r in &rows {
+                bytes.extend_from_slice(&r.to_le_bytes());
+            }
+            let mut metadata = tonic::metadata::MetadataMap::new();
+            metadata.insert_bin(
+                FAILED_ROWS_METADATA,
+                tonic::metadata::MetadataValue::from_bytes(&bytes),
+            );
+            Status::with_metadata(tonic::Code::FailedPrecondition, message, metadata)
+        }
         // Not retryable against this process: it refuses writes until an
         // operator restarts it, and `failed_precondition` says exactly that.
         e @ CodecError::WritesFenced { .. } => Status::failed_precondition(format!("{e}")),
@@ -373,6 +392,26 @@ pub const OP_REMOVE: u8 = 1;
 pub const OP_INSERT_RANGE: u8 = 2;
 pub const OP_REMOVE_RANGE: u8 = 3;
 pub const OP_DELETE_KEY: u8 = 4;
+/// Insert one ordinal only if absent. A point row: `hi == lo`.
+///
+/// The three conditional operations make the whole batch conditional: if any
+/// of their rows does not hold, nothing in the batch is applied and the call
+/// fails `FAILED_PRECONDITION`, naming every failed row in the
+/// [`FAILED_ROWS_METADATA`] trailer. See [`FEATURE_CONDITIONAL_APPLY`].
+pub const OP_INSERT_IF_ABSENT: u8 = 5;
+/// Remove one ordinal only if present. A point row: `hi == lo`.
+pub const OP_REMOVE_IF_PRESENT: u8 = 6;
+/// Insert the `count` lowest ordinals in `lo..=hi` absent from `key`, and the
+/// same ordinals under `also` when that column is set. Needs the optional
+/// `count` column, and reads the optional nullable `also` column; batches with
+/// no such row may omit both. The chosen ordinals come back in the
+/// acknowledgement after its sixteen bytes: per take row, its index (`u32`),
+/// how many (`u32`), then the ordinals (`u64` each), all little-endian.
+pub const OP_TAKE_FIRST_ABSENT: u8 = 7;
+
+/// Binary trailer naming every failed conditional row: little-endian `u32`
+/// row indices, ascending. Also listed in the status message.
+pub const FAILED_ROWS_METADATA: &str = "yesno-failed-rows-bin";
 
 /// `do_put` descriptor commands. **One is required.**
 ///
@@ -469,9 +508,17 @@ pub const FEATURE_MIXED_PUT: u64 = 1 << 0;
 pub const FEATURE_WRITE_TRANSACTIONS: u64 = 1 << 1;
 /// `apply` and a write transaction accept [`yesno_arrow::containers_schema`] batches.
 pub const FEATURE_CONTAINER_PUT: u64 = 1 << 2;
+/// The conditional mutation operations: [`OP_INSERT_IF_ABSENT`],
+/// [`OP_REMOVE_IF_PRESENT`] and [`OP_TAKE_FIRST_ABSENT`]. A server without it
+/// refuses those operation codes as `INVALID_ARGUMENT`, so it cannot misapply
+/// them, but a client should still ask before relying on them.
+pub const FEATURE_CONDITIONAL_APPLY: u64 = 1 << 3;
 
 /// Everything this build implements.
-pub const FEATURES: u64 = FEATURE_MIXED_PUT | FEATURE_WRITE_TRANSACTIONS | FEATURE_CONTAINER_PUT;
+pub const FEATURES: u64 = FEATURE_MIXED_PUT
+    | FEATURE_WRITE_TRANSACTIONS
+    | FEATURE_CONTAINER_PUT
+    | FEATURE_CONDITIONAL_APPLY;
 
 /// Live write transactions a server will hold at once.
 pub const MAX_OPEN_TRANSACTIONS: usize = 256;
@@ -852,6 +899,21 @@ enum Staged {
     /// consumer that mirrored the interface into its own batch enum. This enum is that same
     /// shape, so it takes the same precaution.
     PatchChunk(u64, yesno_core::Prefix48, Box<yesno_core::Container>),
+    InsertIfAbsent(u64, u64),
+    RemoveIfPresent(u64, u64),
+    /// Boxed for the reason `PatchChunk` is: every variant pays for the widest.
+    TakeFirstAbsent(Box<TakeRow>),
+}
+
+/// An [`OP_TAKE_FIRST_ABSENT`] row.
+#[cfg(feature = "server")]
+#[derive(Debug)]
+struct TakeRow {
+    key: u64,
+    lo: u64,
+    hi: u64,
+    n: u32,
+    also: Option<u64>,
 }
 
 #[cfg(feature = "server")]
@@ -872,6 +934,15 @@ fn apply_staged(wb: &mut yesno_core::WriteBatch, ops: Vec<Staged>) {
             }
             Staged::DeleteKey(key) => {
                 wb.delete_key(key);
+            }
+            Staged::InsertIfAbsent(key, ordinal) => {
+                wb.insert_if_absent(key, ordinal);
+            }
+            Staged::RemoveIfPresent(key, ordinal) => {
+                wb.remove_if_present(key, ordinal);
+            }
+            Staged::TakeFirstAbsent(t) => {
+                wb.take_first_absent(t.key, t.lo, t.hi, t.n, t.also);
             }
             Staged::PatchChunk(key, prefix, c) => {
                 // `patch_chunk` computes `( old \ clear ) union set`, so an empty `clear`
@@ -1032,6 +1103,24 @@ fn decode_mutations(b: &RecordBatch) -> Result<Vec<Staged>, Status> {
             )
         })?;
 
+    // Present only in a batch that carries an `OP_TAKE_FIRST_ABSENT` row.
+    let counts = b
+        .column_by_name("count")
+        .map(|c| {
+            c.as_any()
+                .downcast_ref::<UInt64Array>()
+                .ok_or_else(|| Status::invalid_argument("a `count` column must be UInt64"))
+        })
+        .transpose()?;
+    let alsos = b
+        .column_by_name("also")
+        .map(|c| {
+            c.as_any()
+                .downcast_ref::<UInt64Array>()
+                .ok_or_else(|| Status::invalid_argument("an `also` column must be UInt64"))
+        })
+        .transpose()?;
+
     let mut staged = Vec::with_capacity(b.num_rows());
     for i in 0..b.num_rows() {
         let (key, lo, hi) = (keys.value(i), los.value(i), his.value(i));
@@ -1062,6 +1151,42 @@ fn decode_mutations(b: &RecordBatch) -> Result<Vec<Staged>, Status> {
                 range_bounds(i, lo, hi)?;
                 Staged::RemoveRange(key, lo, hi)
             }
+            OP_INSERT_IF_ABSENT => {
+                point("insert_if_absent")?;
+                Staged::InsertIfAbsent(key, lo)
+            }
+            OP_REMOVE_IF_PRESENT => {
+                point("remove_if_present")?;
+                Staged::RemoveIfPresent(key, lo)
+            }
+            OP_TAKE_FIRST_ABSENT => {
+                range_bounds(i, lo, hi)?;
+                let n = counts
+                    .filter(|c| arrow_array::Array::is_valid(*c, i))
+                    .map(|c| c.value(i))
+                    .ok_or_else(|| {
+                        Status::invalid_argument(format!(
+                            "row {i} takes first absent ordinals but the batch has no \
+                             `count` for it"
+                        ))
+                    })?;
+                let n = u32::try_from(n).ok().filter(|&n| n >= 1).ok_or_else(|| {
+                    Status::invalid_argument(format!(
+                        "row {i} asks for {n} ordinals; a take needs 1 to {}",
+                        u32::MAX
+                    ))
+                })?;
+                let also = alsos
+                    .filter(|c| arrow_array::Array::is_valid(*c, i))
+                    .map(|c| c.value(i));
+                Staged::TakeFirstAbsent(Box::new(TakeRow {
+                    key,
+                    lo,
+                    hi,
+                    n,
+                    also,
+                }))
+            }
             OP_DELETE_KEY => {
                 if lo != 0 || hi != 0 {
                     return Err(Status::invalid_argument(format!(
@@ -1075,7 +1200,9 @@ fn decode_mutations(b: &RecordBatch) -> Result<Vec<Staged>, Status> {
                 return Err(Status::invalid_argument(format!(
                     "row {i} has op {other}; expected {OP_INSERT} insert, {OP_REMOVE} \
                      remove, {OP_INSERT_RANGE} insert_range, {OP_REMOVE_RANGE} \
-                     remove_range, or {OP_DELETE_KEY} delete_key"
+                     remove_range, {OP_DELETE_KEY} delete_key, {OP_INSERT_IF_ABSENT} \
+                     insert_if_absent, {OP_REMOVE_IF_PRESENT} remove_if_present, or \
+                     {OP_TAKE_FIRST_ABSENT} take_first_absent"
                 )))
             }
         });
@@ -2211,6 +2338,7 @@ impl FlightService for YesnoFlightService {
         let mut rows = 0u64;
         let mut batch_count = 0u64;
         let mut version = 0u64;
+        let mut taken: Vec<(u32, Vec<u64>)> = Vec::new();
         // `apply`'s own running totals, the counterparts of `tx.ops` and
         // `tx.container_bytes`. `rows` is what the caller wrote; `ops` is what the server is
         // holding to write it, and only the latter is a memory bound.
@@ -2379,13 +2507,13 @@ impl FlightService for YesnoFlightService {
                 rows,
                 operation,
             );
-            version = tokio::task::spawn_blocking(move || {
-                commit_span.in_scope(move || -> Result<u64, Status> {
-                    Ok(wb.commit().map_err(engine_status)?.version)
-                })
+            let outcome = tokio::task::spawn_blocking(move || {
+                commit_span.in_scope(move || wb.commit_outcome().map_err(engine_status))
             })
             .await
             .map_err(|e| Status::internal(e.to_string()))??;
+            version = outcome.committed.version;
+            taken = outcome.taken;
         }
 
         tracing::Span::current().record("batches", batch_count);
@@ -2410,6 +2538,16 @@ impl FlightService for YesnoFlightService {
         let mut metadata = Vec::with_capacity(16);
         metadata.extend_from_slice(&rows.to_le_bytes());
         metadata.extend_from_slice(&version.to_le_bytes());
+        // What each take chose, after the sixteen bytes and only when there
+        // was a take: a client that never sends one keeps reading exactly
+        // sixteen. See `OP_TAKE_FIRST_ABSENT`.
+        for (row, ordinals) in &taken {
+            metadata.extend_from_slice(&row.to_le_bytes());
+            metadata.extend_from_slice(&(ordinals.len() as u32).to_le_bytes());
+            for o in ordinals {
+                metadata.extend_from_slice(&o.to_le_bytes());
+            }
+        }
         let out = futures::stream::once(async move {
             Ok(PutResult {
                 app_metadata: metadata.into(),

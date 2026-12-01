@@ -906,6 +906,56 @@ impl From<SpaceAmp> for SpaceAmpPolicy {
     }
 }
 
+/// `db.shard_key_mask`: a string, hex ( `"0x00ffffff00000000"` ) or decimal, or
+/// a plain integer. A string because a TOML integer is a signed 64-bit value and
+/// cannot spell a mask with the top bit set, which includes the default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShardKeyMask(pub u64);
+
+impl Default for ShardKeyMask {
+    fn default() -> Self {
+        ShardKeyMask(u64::MAX)
+    }
+}
+
+impl Serialize for ShardKeyMask {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&format!("{:#018x}", self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for ShardKeyMask {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Text(String),
+            Number(u64),
+        }
+        let mask = match Raw::deserialize(d)? {
+            Raw::Number(n) => n,
+            Raw::Text(t) => {
+                let t = t.trim().replace('_', "");
+                match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                    Some(hex) => u64::from_str_radix(hex, 16),
+                    None => t.parse(),
+                }
+                .map_err(|_| {
+                    serde::de::Error::custom(format!(
+                        "db.shard_key_mask `{t}` is not a hex ( 0x... ) or decimal u64"
+                    ))
+                })?
+            }
+        };
+        if mask == 0 {
+            return Err(serde::de::Error::custom(
+                "db.shard_key_mask of 0 would put every key on one shard; set db.shards = 1",
+            ));
+        }
+        Ok(ShardKeyMask(mask))
+    }
+}
+
 /// Mirrors [`DbOptions`] key for key.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -916,6 +966,10 @@ pub struct DbConfig {
     /// daemon warns at startup when the two disagree, which turns a silent
     /// adoption into something an operator can see.
     pub shards: usize,
+    /// The key bits that choose a shard; keys agreeing on them share one, so a
+    /// batch over them commits on one shard. All ones by default. A creation
+    /// parameter, like `shards`, and warned about the same way.
+    pub shard_key_mask: ShardKeyMask,
     pub max_readers: usize,
     pub commit_ring: usize,
     pub evacuate_per_checkpoint: usize,
@@ -936,6 +990,7 @@ impl Default for DbConfig {
         let d = DbOptions::default();
         DbConfig {
             shards: d.shards,
+            shard_key_mask: ShardKeyMask(d.route_mask),
             max_readers: d.max_readers,
             commit_ring: d.commit_ring,
             evacuate_per_checkpoint: d.evacuate_per_checkpoint,
@@ -952,6 +1007,7 @@ impl From<DbConfig> for DbOptions {
     fn from(c: DbConfig) -> Self {
         DbOptions {
             shards: c.shards,
+            route_mask: c.shard_key_mask.0,
             policy: c.checkpoint.into(),
             evacuate_per_checkpoint: c.evacuate_per_checkpoint,
             max_readers: c.max_readers,
@@ -1940,6 +1996,26 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    /// `db.shard_key_mask` takes hex, decimal, or a TOML integer, and refuses
+    /// zero, which would put every key on one shard.
+    #[test]
+    fn a_shard_key_mask_parses_from_hex_decimal_or_integer() {
+        let parse =
+            |toml_text: &str| toml::from_str::<DbConfig>(toml_text).map(|c| c.shard_key_mask.0);
+        assert_eq!(parse("").unwrap(), u64::MAX);
+        assert_eq!(
+            parse("shard_key_mask = \"0x00ff_ffff_0000_0000\"").unwrap(),
+            0x00FF_FFFF_0000_0000
+        );
+        assert_eq!(
+            parse("shard_key_mask = \"4294967295\"").unwrap(),
+            0xFFFF_FFFF
+        );
+        assert_eq!(parse("shard_key_mask = 65535").unwrap(), 0xFFFF);
+        assert!(parse("shard_key_mask = \"0\"").is_err());
+        assert!(parse("shard_key_mask = \"0xzz\"").is_err());
+    }
+
     use super::*;
 
     #[test]

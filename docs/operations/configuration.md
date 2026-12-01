@@ -266,6 +266,19 @@ action = "allow"
 The shard count is creation-only. Once a directory has a manifest, its
 persisted routing map wins over configuration.
 
+`db.shard_key_mask` chooses which bits of a key pick its shard, and is
+creation-only for the same reason. Keys that agree on the masked bits share a
+shard, so a write batch touching only such keys commits on one shard instead of
+synchronizing several: a batch over three or four shards has been measured at
+about 1.7 times the latency of a single-shard one unloaded, and twice that with
+half the throughput at 64 concurrent writers. With keys laid out as
+`kind:8 | event:24 | sub:32`, for instance, `"0x00ffffff00000000"` keeps every
+key of one event on one shard. The cost is balance: all traffic for keys that
+agree on the mask goes through one shard's lock and log. The value is a string,
+hex or decimal, because a TOML integer cannot hold a mask with its top bit set;
+the default is all ones, which routes by the whole key. A database created with
+a mask cannot be opened by a release that predates the setting.
+
 Every Flight `GetFlightInfo` keeps the version it answered from open for the
 `DoGet` that follows, for `server.flight.ticket_lease_secs` (30 by default). Each
 open version holds one of `db.max_readers` reader slots. Leases are capped at

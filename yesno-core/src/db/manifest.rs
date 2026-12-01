@@ -79,6 +79,15 @@ const FMT_MAJOR: u16 = 2;
 /// Still read, so a database written before the term existed opens with term 0
 /// and is rewritten as v2 by the next manifest write.
 const FMT_MAJOR_NO_TERM: u16 = 1;
+/// A database whose keys route through a mask ( [`Manifest::route_mask`] ).
+///
+/// **Only such a database is written as v3**; one with the default mask is
+/// still written as v2, byte for byte as before, so nothing changes for it and
+/// an older binary still opens it. An older binary reading a v3 slot checksums
+/// it correctly, because the first CRC's range is unchanged, and then refuses
+/// it on the version: it would otherwise route every key by its whole value
+/// and find nothing where the masked routing put it.
+const FMT_MAJOR_ROUTE_MASK: u16 = 3;
 
 /// One slot. Generous: the payload is 556 bytes and the slack is what lets a
 /// field be added without moving the second slot, which would make an older
@@ -108,6 +117,12 @@ const OFF_TERM: usize = 44;
 const OFF_MAP: usize = 48;
 const OFF_CRC: usize = OFF_MAP + 2 * VSHARDS as usize;
 const END: usize = OFF_CRC + 4;
+/// v3 only: the route mask, after the v2 image, and a second CRC over
+/// everything before it. Placed after the first CRC so that CRC's range, and
+/// with it an older binary's reading of the slot, is unchanged.
+const OFF_MASK: usize = END;
+const OFF_CRC2: usize = OFF_MASK + 8;
+const END_V3: usize = OFF_CRC2 + 4;
 
 /// Identity and routing for one database.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,6 +141,21 @@ pub struct Manifest {
     pub term: u32,
     /// `vshard -> shard`, one entry per [`VSHARDS`].
     pub map: Vec<u16>,
+    /// The bits of a key that choose its shard: routing is
+    /// `map[vshard_of(key & route_mask)]`.
+    ///
+    /// All ones by default, which routes every key by its whole value, as
+    /// before this field existed. A narrower mask puts keys that agree on the
+    /// masked bits on one shard, so a batch touching only such keys commits on
+    /// one shard and skips the cross-shard sync round. Measured by an external
+    /// consumer on 2026-12-01: a commit touching three or four shards cost about
+    /// 1.7x a single-shard one unloaded and 2x at 64 workers, at half the
+    /// throughput. The cost is balance: every key that agrees on the masked
+    /// bits shares one shard's lock and log.
+    ///
+    /// **Fixed at creation**, like the shard count: changing it would move keys
+    /// to shards that do not hold them.
+    pub route_mask: u64,
 }
 
 impl Manifest {
@@ -145,7 +175,24 @@ impl Manifest {
             // promotion makes it 1.
             term: 0,
             map: (0..VSHARDS).map(|v| (v % shards) as u16).collect(),
+            route_mask: u64::MAX,
         }
+    }
+
+    /// The same manifest with keys routed by `mask`; see [`Self::route_mask`].
+    pub fn with_route_mask(mut self, mask: u64) -> Self {
+        self.route_mask = mask;
+        self
+    }
+
+    /// The shard owning `key`: its masked value's vshard, through the map.
+    ///
+    /// **Every routing site goes through here**, so the mask cannot be applied
+    /// by some and forgotten by others: a write and a read that disagreed
+    /// about a key's shard would lose it silently.
+    #[inline]
+    pub fn shard_of_key(&self, key: u64) -> usize {
+        self.shard_of_vshard(crate::db::vshard_of(key & self.route_mask))
     }
 
     /// The shard owning `vshard`.
@@ -167,8 +214,16 @@ impl Manifest {
             let o = OFF_MAP + i * 2;
             b[o..o + 2].copy_from_slice(&s.to_le_bytes());
         }
+        if self.route_mask != u64::MAX {
+            b[OFF_MAJOR..OFF_MAJOR + 2].copy_from_slice(&FMT_MAJOR_ROUTE_MASK.to_le_bytes());
+        }
         let crc = crc32c(&b[..OFF_CRC]);
         b[OFF_CRC..OFF_CRC + 4].copy_from_slice(&crc.to_le_bytes());
+        if self.route_mask != u64::MAX {
+            b[OFF_MASK..OFF_MASK + 8].copy_from_slice(&self.route_mask.to_le_bytes());
+            let crc2 = crc32c(&b[..OFF_CRC2]);
+            b[OFF_CRC2..OFF_CRC2 + 4].copy_from_slice(&crc2.to_le_bytes());
+        }
         b
     }
 
@@ -188,9 +243,27 @@ impl Manifest {
         }
 
         let major = u16::from_le_bytes(b[OFF_MAJOR..OFF_MAJOR + 2].try_into().unwrap());
-        if major != FMT_MAJOR && major != FMT_MAJOR_NO_TERM {
+        if major != FMT_MAJOR && major != FMT_MAJOR_NO_TERM && major != FMT_MAJOR_ROUTE_MASK {
             return Err(CodecError::UnsupportedEncoding);
         }
+        let route_mask = if major == FMT_MAJOR_ROUTE_MASK {
+            if b.len() < END_V3 {
+                return Ok(None);
+            }
+            let stored = u32::from_le_bytes(b[OFF_CRC2..OFF_CRC2 + 4].try_into().unwrap());
+            if crc32c(&b[..OFF_CRC2]) != stored {
+                return Ok(None); // torn after the first CRC
+            }
+            let mask = u64::from_le_bytes(b[OFF_MASK..OFF_MASK + 8].try_into().unwrap());
+            if mask == 0 {
+                return Err(CodecError::Invariant(
+                    "manifest routes every key by a zero mask",
+                ));
+            }
+            mask
+        } else {
+            u64::MAX
+        };
         // Refused rather than adapted. The map's length *is* `VSHARDS`, so a
         // file written under a different value cannot be reinterpreted — it
         // routes differently, and a reader that guessed would return wrong
@@ -227,6 +300,7 @@ impl Manifest {
             // separate migration step is needed.
             term: u32::from_le_bytes(b[OFF_TERM..OFF_TERM + 4].try_into().unwrap()),
             map,
+            route_mask,
         }))
     }
 }
@@ -288,6 +362,41 @@ mod tests {
 
     fn m() -> Manifest {
         Manifest::create([7u8; 16], 4)
+    }
+
+    /// The default mask is written exactly as before the mask existed, so an
+    /// older binary still opens such a database.
+    #[test]
+    fn a_default_mask_is_written_as_v2_and_round_trips() {
+        let b = m().encode();
+        assert_eq!(
+            u16::from_le_bytes(b[OFF_MAJOR..OFF_MAJOR + 2].try_into().unwrap()),
+            FMT_MAJOR
+        );
+        assert!(
+            b[END..].iter().all(|&x| x == 0),
+            "nothing past the v2 image"
+        );
+        assert_eq!(Manifest::decode(&b).unwrap().unwrap().route_mask, u64::MAX);
+    }
+
+    /// A masked manifest is v3, round-trips its mask, and is torn, not
+    /// misread, when the bytes after the first CRC are damaged.
+    #[test]
+    fn a_route_mask_is_written_as_v3_and_its_tail_is_checksummed() {
+        let masked = m().with_route_mask(0x00FF_FFFF_0000_0000);
+        let mut b = masked.encode();
+        assert_eq!(
+            u16::from_le_bytes(b[OFF_MAJOR..OFF_MAJOR + 2].try_into().unwrap()),
+            FMT_MAJOR_ROUTE_MASK
+        );
+        assert_eq!(Manifest::decode(&b).unwrap().unwrap(), masked);
+        b[OFF_MASK] ^= 0xFF;
+        assert_eq!(
+            Manifest::decode(&b).unwrap(),
+            None,
+            "a damaged mask is a torn slot"
+        );
     }
 
     #[test]
@@ -362,7 +471,9 @@ mod tests {
         };
 
         let mut b = m().encode();
-        b[OFF_MAJOR..OFF_MAJOR + 2].copy_from_slice(&(FMT_MAJOR + 1).to_le_bytes());
+        // The first major no build has written. Was `FMT_MAJOR + 1` until v3
+        // became the route-mask format.
+        b[OFF_MAJOR..OFF_MAJOR + 2].copy_from_slice(&(FMT_MAJOR_ROUTE_MASK + 1).to_le_bytes());
         assert!(Manifest::decode(&reseal(b)).is_err(), "future format");
 
         let mut b = m().encode();

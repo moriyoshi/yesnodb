@@ -841,6 +841,15 @@ pub enum SpaceAmpPolicy {
 #[derive(Clone, Debug)]
 pub struct DbOptions {
     pub shards: usize,
+    /// The bits of a key that choose its shard: a key routes by
+    /// `vshard_of(key & route_mask)`, so keys that agree on the masked bits
+    /// share a shard and a batch over them commits on one. All ones by
+    /// default, which routes by the whole key.
+    ///
+    /// **Creation-only**, like `shards`: a new database records it in its
+    /// MANIFEST, and an existing one routes by what it recorded whatever this
+    /// says. Zero is refused, because it would put every key on one shard.
+    pub route_mask: u64,
     /// When to checkpoint, and when to stall a writer.
     ///
     /// The stall is the **only** bound on memtable growth. Without it a
@@ -911,6 +920,7 @@ impl Default for DbOptions {
     fn default() -> Self {
         DbOptions {
             shards: 8,
+            route_mask: u64::MAX,
             policy: crate::checkpoint::CheckpointPolicy::default(),
             evacuate_per_checkpoint: EVACUATE_PER_CHECKPOINT,
             max_readers: 4096,
@@ -967,7 +977,8 @@ impl Db {
                 // No directory to persist to, but routing must be the same
                 // function it is on disk — otherwise the in-memory and durable
                 // paths could disagree about which shard owns a key.
-                route: manifest::Manifest::create([0u8; 16], opts.shards as u32),
+                route: manifest::Manifest::create([0u8; 16], opts.shards as u32)
+                    .with_route_mask(opts.route_mask),
                 retention: Default::default(),
                 policy: opts.policy,
                 evacuate_per_checkpoint: opts.evacuate_per_checkpoint,
@@ -1251,7 +1262,13 @@ impl Db {
                     Ok(b) if b.len() == 16 => b.try_into().unwrap(),
                     _ => fresh_uuid(),
                 };
-                let m = manifest::Manifest::create(id, opts.shards as u32);
+                if opts.route_mask == 0 {
+                    return Err(CodecError::Invariant(
+                        "a route mask of zero puts every key on one shard; use shards = 1",
+                    ));
+                }
+                let m = manifest::Manifest::create(id, opts.shards as u32)
+                    .with_route_mask(opts.route_mask);
                 write_manifest(&manifest_path, &m)?;
                 m
             }
@@ -1685,6 +1702,12 @@ impl Db {
         self.inner.shards.len()
     }
 
+    /// The key bits that choose a shard, as this database's MANIFEST records
+    /// them; see [`DbOptions::route_mask`].
+    pub fn route_mask(&self) -> u64 {
+        self.inner.route.route_mask
+    }
+
     #[inline]
     pub fn is_durable(&self) -> bool {
         self.inner.shards.first().is_some_and(|s| s.store.is_some())
@@ -1707,7 +1730,7 @@ impl Db {
     }
 
     pub fn shard_of(&self, key: u64) -> usize {
-        self.inner.route.shard_of_vshard(vshard_of(key))
+        self.inner.route.shard_of_key(key)
     }
 
     /// Versions at or below this are readable.
@@ -2029,6 +2052,9 @@ impl Db {
             err: None,
             keys_ascending: true,
             last_key: None,
+            rows: 0,
+            conditions: Vec::new(),
+            takes: Vec::new(),
         }
     }
 
@@ -3916,6 +3942,44 @@ pub struct WriteBatch {
     keys_ascending: bool,
     /// Last key recorded, for the comparison above.
     last_key: Option<u64>,
+    /// Rows recorded so far: one per builder call. A conditional row's failure
+    /// is reported by this index, which is what a wire client numbers its rows
+    /// by.
+    rows: u32,
+    /// Presence each conditional row requires; see [`Self::insert_if_absent`].
+    conditions: Vec<Condition>,
+    /// Ranges to claim from; see [`Self::take_first_absent`].
+    takes: Vec<Take>,
+}
+
+/// A row's requirement on one ordinal, judged against the state before the
+/// batch.
+struct Condition {
+    row: u32,
+    key: u64,
+    ordinal: u64,
+    /// `true` for `remove_if_present`, `false` for `insert_if_absent`.
+    present: bool,
+}
+
+/// A `take_first_absent` row, resolved into inserts under the shard locks.
+struct Take {
+    row: u32,
+    /// Position in `ops` its inserts take, so the batch keeps row order.
+    at: usize,
+    key: u64,
+    lo: u64,
+    hi: u64,
+    n: u32,
+    also: Option<u64>,
+}
+
+/// What a commit did, including the ordinals each `take_first_absent` chose.
+#[derive(Debug, Clone)]
+pub struct CommitOutcome {
+    pub committed: Committed,
+    /// `( row, ordinals )` for each take, in row order; ordinals ascending.
+    pub taken: Vec<(u32, Vec<u64>)>,
 }
 
 impl WriteBatch {
@@ -3927,6 +3991,7 @@ impl WriteBatch {
     /// optimization without failing a test, which is why there is one door.
     #[inline]
     fn push_op(&mut self, op: Op) {
+        self.rows = self.rows.saturating_add(1);
         let k = op.key();
         if self.last_key.is_some_and(|prev| k < prev) {
             self.keys_ascending = false;
@@ -3971,6 +4036,212 @@ impl WriteBatch {
         }
         self.push_op(Op::Insert(key, ordinal));
         self
+    }
+
+    /// Insert `ordinal` under `key` only if it is absent; otherwise the whole
+    /// batch fails with [`CodecError::PreconditionFailed`] naming this row, and
+    /// nothing in it is applied.
+    ///
+    /// Judged against the state **before** the batch, under the shard locks the
+    /// commit holds, so two batches claiming the same ordinal cannot both
+    /// succeed. Across shards too: the batch is still one commit.
+    pub fn insert_if_absent(&mut self, key: u64, ordinal: u64) -> &mut Self {
+        if !self.reject_out_of_range(ordinal) {
+            return self;
+        }
+        self.conditions.push(Condition {
+            row: self.rows,
+            key,
+            ordinal,
+            present: false,
+        });
+        self.push_op(Op::Insert(key, ordinal));
+        self
+    }
+
+    /// Remove `ordinal` from `key` only if it is present; otherwise the whole
+    /// batch fails, as for [`Self::insert_if_absent`].
+    pub fn remove_if_present(&mut self, key: u64, ordinal: u64) -> &mut Self {
+        if !self.reject_out_of_range(ordinal) {
+            return self;
+        }
+        self.conditions.push(Condition {
+            row: self.rows,
+            key,
+            ordinal,
+            present: true,
+        });
+        self.push_op(Op::Remove(key, ordinal));
+        self
+    }
+
+    /// Insert under `key` the `n` lowest ordinals in `[lo, hi]` (inclusive)
+    /// that are absent from it, and the same ordinals under `also` when given.
+    /// [`Self::commit_outcome`] reports which were chosen.
+    ///
+    /// "Absent" is judged against the state before the batch, and an ordinal
+    /// an earlier row of this batch inserts under `key` counts as taken. When
+    /// fewer than `n` are free the whole batch fails, as for
+    /// [`Self::insert_if_absent`]. `n` must be at least 1.
+    pub fn take_first_absent(
+        &mut self,
+        key: u64,
+        lo: u64,
+        hi: u64,
+        n: u32,
+        also: Option<u64>,
+    ) -> &mut Self {
+        if !self.reject_out_of_range(lo) || !self.reject_out_of_range(hi) {
+            return self;
+        }
+        if n == 0 || lo > hi {
+            self.err.get_or_insert(CodecError::Invariant(
+                "take_first_absent needs n of at least 1 and lo <= hi",
+            ));
+            return self;
+        }
+        self.takes.push(Take {
+            row: self.rows,
+            at: self.ops.len(),
+            key,
+            lo,
+            hi,
+            n,
+            also,
+        });
+        self.rows = self.rows.saturating_add(1);
+        self.keys_ascending = false;
+        self
+    }
+
+    /// Lock every shard a conditional batch touches, judge its conditions,
+    /// and resolve its takes into inserts.
+    ///
+    /// Returns the guards, which the commit keeps through version assignment,
+    /// the inserts the takes resolved to, and what each take chose. On any
+    /// failed row it releases the locks and fails the batch before a version is
+    /// assigned, so nothing is applied and nothing waits on it.
+    #[allow(clippy::type_complexity)]
+    fn resolve_conditional(
+        &self,
+    ) -> Result<(
+        Vec<std::sync::MutexGuard<'_, ()>>,
+        Vec<(usize, Op)>,
+        Vec<(u32, Vec<u64>)>,
+    )> {
+        let inner = &self.handle.inner;
+        let route = |k: u64| inner.route.shard_of_key(k);
+        let mut shards: std::collections::BTreeSet<usize> =
+            self.ops.iter().map(|op| route(op.key())).collect();
+        for t in &self.takes {
+            shards.insert(route(t.key));
+            if let Some(d) = t.also {
+                shards.insert(route(d));
+            }
+        }
+        // Ascending, as `commit` locks, so conditional and plain batches
+        // cannot deadlock against each other.
+        let guards: Vec<_> = shards
+            .iter()
+            .map(|&s| inner.shards[s].write.lock().unwrap())
+            .collect();
+
+        // The latest state of a chunk: the memtable's newest version, which
+        // includes commits applied and not yet visible, else the store.
+        let mut cache: std::collections::HashMap<(u64, u64), Option<crate::Container>> =
+            Default::default();
+        let mut chunk = |key: u64, prefix: u64| -> Option<crate::Container> {
+            cache
+                .entry((key, prefix))
+                .or_insert_with(|| {
+                    let shard = &inner.shards[route(key)];
+                    let mem = shard.mem.read().unwrap();
+                    match mem.get(ChunkKey::new(key, prefix), Version::MAX) {
+                        Some(Some(c)) => Some(c.clone()),
+                        Some(None) => None,
+                        None => {
+                            drop(mem);
+                            shard.disk_chunk(key, prefix)
+                        }
+                    }
+                })
+                .clone()
+        };
+        let mut present = |key: u64, ordinal: u64| -> bool {
+            chunk(key, ordinal >> crate::CHUNK_BITS).is_some_and(|c| c.contains(ordinal as u16))
+        };
+
+        let mut failed: Vec<u32> = Vec::new();
+        for c in &self.conditions {
+            if present(c.key, c.ordinal) != c.present {
+                failed.push(c.row);
+            }
+        }
+
+        // Ordinals the batch itself inserts, which a take must not choose.
+        let mut claimed: std::collections::HashSet<(u64, u64)> = Default::default();
+        let mut claimed_ranges: Vec<(u64, u64, u64)> = Vec::new();
+        for op in &self.ops {
+            match *op {
+                Op::Insert(k, o) => {
+                    claimed.insert((k, o));
+                }
+                Op::InsertRange(k, lo, hi) => claimed_ranges.push((k, lo, hi)),
+                _ => {}
+            }
+        }
+        let mut inserts: Vec<(usize, Op)> = Vec::new();
+        let mut taken: Vec<(u32, Vec<u64>)> = Vec::new();
+        for t in &self.takes {
+            let mut chosen = Vec::with_capacity(t.n as usize);
+            let mut o = t.lo;
+            'scan: while chosen.len() < t.n as usize {
+                let prefix = o >> crate::CHUNK_BITS;
+                let end = ((prefix + 1) << crate::CHUNK_BITS)
+                    .saturating_sub(1)
+                    .min(t.hi);
+                let c = chunk(t.key, prefix);
+                loop {
+                    let free = !c.as_ref().is_some_and(|c| c.contains(o as u16))
+                        && !claimed.contains(&(t.key, o))
+                        && !claimed_ranges
+                            .iter()
+                            .any(|&(k, lo, hi)| k == t.key && lo <= o && o <= hi);
+                    if free {
+                        chosen.push(o);
+                        if chosen.len() == t.n as usize {
+                            break 'scan;
+                        }
+                    }
+                    if o >= end {
+                        break;
+                    }
+                    o += 1;
+                }
+                if end >= t.hi {
+                    break;
+                }
+                o = end + 1;
+            }
+            if chosen.len() < t.n as usize {
+                failed.push(t.row);
+                continue;
+            }
+            for &o in &chosen {
+                claimed.insert((t.key, o));
+                inserts.push((t.at, Op::Insert(t.key, o)));
+                if let Some(d) = t.also {
+                    inserts.push((t.at, Op::Insert(d, o)));
+                }
+            }
+            taken.push((t.row, chosen));
+        }
+        if !failed.is_empty() {
+            drop(guards);
+            failed.sort_unstable();
+            return Err(CodecError::PreconditionFailed { rows: failed });
+        }
+        Ok((guards, inserts, taken))
     }
 
     /// Removing an out-of-range ordinal is rejected rather than treated as the
@@ -4233,6 +4504,12 @@ impl WriteBatch {
 
     /// Apply the batch atomically.
     pub fn commit(self) -> Result<Committed> {
+        self.commit_outcome().map(|outcome| outcome.committed)
+    }
+
+    /// [`Self::commit`], also reporting what each
+    /// [`take_first_absent`](Self::take_first_absent) row chose.
+    pub fn commit_outcome(self) -> Result<CommitOutcome> {
         #[cfg(feature = "tracing")]
         let span = tracing::debug_span!(
             "yesno.db.commit",
@@ -4260,12 +4537,28 @@ impl WriteBatch {
             return Err(e);
         }
         self.handle.check_fence(u64::MAX)?;
-        if self.ops.is_empty() {
-            return Ok(Committed {
-                version: self.handle.inner.oracle.visible(),
-                changed: 0,
-                shards: 0,
+        if self.ops.is_empty() && self.takes.is_empty() {
+            return Ok(CommitOutcome {
+                committed: Committed {
+                    version: self.handle.inner.oracle.visible(),
+                    changed: 0,
+                    shards: 0,
+                },
+                taken: Vec::new(),
             });
+        }
+        // A batch with conditions or takes locks its shards first, judges
+        // them, and only then plans: a take's ordinals are unknown until then.
+        // Every other batch keeps planning outside the locks.
+        let conditional = !self.conditions.is_empty() || !self.takes.is_empty();
+        let mut held = None;
+        let mut take_inserts: Vec<(usize, Op)> = Vec::new();
+        let mut taken: Vec<(u32, Vec<u64>)> = Vec::new();
+        if conditional {
+            let (guards, inserts, chosen) = self.resolve_conditional()?;
+            held = Some(guards);
+            take_inserts = inserts;
+            taken = chosen;
         }
         // Group by physical shard, through the persisted map. Not
         // `vshard_of(key) % shards.len()`: this is the *write* half of the same
@@ -4275,9 +4568,21 @@ impl WriteBatch {
         // separates them until the map is permuted — which is exactly what a
         // shard-count change would do.
         let mut by_shard: std::collections::BTreeMap<usize, Vec<&Op>> = Default::default();
-        for op in &self.ops {
-            let s = self.handle.inner.route.shard_of_vshard(vshard_of(op.key()));
-            by_shard.entry(s).or_default().push(op);
+        {
+            // A take's inserts go at its row's position, so row order holds.
+            let mut extra = take_inserts.iter().peekable();
+            for (i, op) in self.ops.iter().enumerate() {
+                while let Some((_, ins)) = extra.next_if(|(at, _)| *at == i) {
+                    let s = self.handle.inner.route.shard_of_key(ins.key());
+                    by_shard.entry(s).or_default().push(ins);
+                }
+                let s = self.handle.inner.route.shard_of_key(op.key());
+                by_shard.entry(s).or_default().push(op);
+            }
+            for (_, ins) in extra {
+                let s = self.handle.inner.route.shard_of_key(ins.key());
+                by_shard.entry(s).or_default().push(ins);
+            }
         }
         // **Stable sort by key, so same-key operations are adjacent.**
         //
@@ -4352,10 +4657,23 @@ impl WriteBatch {
 
         // Ascending shard order: uniform ordering is what prevents deadlock
         // between concurrent multi-shard batches.
-        let mut guards = Vec::with_capacity(participants.len());
-        for &s in &participants {
-            guards.push(self.handle.inner.shards[s].write.lock().unwrap());
-        }
+        let guards = match held.take() {
+            Some(guards) => {
+                debug_assert_eq!(
+                    guards.len(),
+                    participants.len(),
+                    "a conditional batch locked other shards than it writes"
+                );
+                guards
+            }
+            None => {
+                let mut guards = Vec::with_capacity(participants.len());
+                for &s in &participants {
+                    guards.push(self.handle.inner.shards[s].write.lock().unwrap());
+                }
+                guards
+            }
+        };
 
         // Late assignment, inside the locks. This is what gives I5.
         //
@@ -4802,7 +5120,7 @@ impl WriteBatch {
             shards = committed.shards,
             "commit completed"
         );
-        Ok(committed)
+        Ok(CommitOutcome { committed, taken })
     }
 
     /// Discard without applying. No version is consumed, so nothing to abort.
@@ -4911,7 +5229,7 @@ impl Snapshot {
         // Through the map, for the same reason `WriteBatch::commit` is: a
         // reader recomputing a modulo would look in a different shard than the
         // writer used the moment the map stops being the identity permutation.
-        self.db.route.shard_of_vshard(vshard_of(key))
+        self.db.route.shard_of_key(key)
     }
 
     fn shard_for(&self, key: u64) -> &Shard {
@@ -6433,7 +6751,7 @@ mod tests {
         .unwrap();
 
         // Two keys on different shards: independent WALs, independent fsyncs.
-        let shard_of = |k: u64| db.inner.route.shard_of_vshard(vshard_of(k));
+        let shard_of = |k: u64| db.inner.route.shard_of_key(k);
         let (mut slow_key, mut fast_key) = (0u64, 0u64);
         for k in 2u64..512 {
             if shard_of(k) != shard_of(1) {

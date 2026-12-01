@@ -268,6 +268,14 @@ pub async fn start_with_plugin(
              and the MANIFEST wins"
         );
     }
+    if db.route_mask() != cfg.db.shard_key_mask.0 {
+        tracing::warn!(
+            configured = format!("{:#018x}", cfg.db.shard_key_mask.0),
+            actual = format!("{:#018x}", db.route_mask()),
+            "db.shard_key_mask is a creation parameter; this database's MANIFEST says \
+             otherwise and the MANIFEST wins"
+        );
+    }
 
     let listener = tokio::net::TcpListener::bind(cfg.flight_addr()?).await?;
     let flight_addr = listener.local_addr()?;

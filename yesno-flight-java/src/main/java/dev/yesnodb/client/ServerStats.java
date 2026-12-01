@@ -27,6 +27,15 @@ public record ServerStats(
    */
   public static final long FEATURE_CONTAINER_PUT = 1L << 2;
 
+  /**
+   * Conditional operations in an apply: insert-if-absent, remove-if-present and take-first-absent,
+   * all or nothing across the batch.
+   *
+   * <p>Declared so this client can name every bit the server advertises. Only the Go client can
+   * send these operations so far.
+   */
+  public static final long FEATURE_CONDITIONAL_APPLY = 1L << 3;
+
   /** Whether every bit in {@code wanted} is implemented. */
   public boolean supports(long wanted) {
     return (features & wanted) == wanted;

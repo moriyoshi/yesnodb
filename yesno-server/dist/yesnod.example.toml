@@ -136,6 +136,10 @@ sampler = "parent_based_always_on"
 sample_ratio = 1.0
 
 [db]
+# **Creation-only**, like `shards` below: the bits of a key that choose its
+# shard. Keys that agree on them share one, so a batch over them commits on one
+# shard. All ones by default; a string because TOML integers are signed.
+# shard_key_mask = "0x00ffffff00000000"
 # **Creation-only.** After the directory exists the persisted MANIFEST wins,
 # because the shard count is half the routing function and changing it under
 # live data would send keys to shards that do not hold them. `yesnod` warns when

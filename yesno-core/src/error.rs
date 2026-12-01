@@ -189,6 +189,18 @@ pub enum CodecError {
     /// safe. Reported as `Internal` until 2026-11-30.
     #[error("the commit ring is full: too many commits are in flight. Retry.")]
     CommitRingFull,
+    /// One or more conditional rows of a batch did not hold, so **nothing** in
+    /// the batch was applied and no version was assigned.
+    ///
+    /// `rows` lists every failed row, ascending, by its index in the batch:
+    /// an `insert_if_absent` whose ordinal was present, a `remove_if_present`
+    /// whose ordinal was absent, or a `take_first_absent` that found fewer free
+    /// ordinals than it asked for. All of them, not the first, so a caller
+    /// claiming several seats learns every one that was taken. Conditions are
+    /// judged against the state before the batch, read under the participant
+    /// shards' write locks.
+    #[error("{} conditional row(s) did not hold, so nothing was applied: rows {rows:?}", rows.len())]
+    PreconditionFailed { rows: Vec<u32> },
     /// A commit at `version` could not be resolved durably, so this handle
     /// refuses writes until the database is reopened.
     ///

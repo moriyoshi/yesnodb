@@ -712,3 +712,63 @@ func uniqueOrdinals(ordinals []uint64) map[uint64]struct{} {
 	}
 	return unique
 }
+
+// The conditional operations end to end: a failure applies nothing and names
+// every failed row, and a take reports what it chose by its row's index.
+func TestConditionalApplyAgainstRealServer(t *testing.T) {
+	server := startServer(t, serverOpen)
+	client, err := Dial(server.address, WithInsecureTransport())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	if ok, err := client.Supports(ctx, FeatureConditionalApply); err != nil || !ok {
+		t.Fatalf("Supports(FeatureConditionalApply) = %v, %v", ok, err)
+	}
+	const taken, hold, other = 20, 21, 22
+	if _, err := client.Insert(ctx, []Pair{{Key: taken, Ordinal: 3}, {Key: taken, Ordinal: 5}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Two of four rows fail: nothing lands, and both are named.
+	_, err = client.Apply(ctx, []Mutation{
+		InsertIfAbsent(taken, 3), // row 0: taken
+		InsertIfAbsent(taken, 4), // row 1: free
+		Insert(other, 1),         // row 2: plain
+		InsertIfAbsent(taken, 5), // row 3: taken
+	})
+	var failed *PreconditionError
+	if !errors.As(err, &failed) || !reflect.DeepEqual(failed.Rows, []int{0, 3}) {
+		t.Fatalf("Apply = %v; want a PreconditionError naming rows 0 and 3", err)
+	}
+	if got := ordinalsOf(ctx, t, client, taken); !reflect.DeepEqual(got, []uint64{3, 5}) {
+		t.Fatalf("key %d = %v; a failed Apply must apply nothing", taken, got)
+	}
+	if got := ordinalsOf(ctx, t, client, other); len(got) != 0 {
+		t.Fatalf("key %d = %v; the plain row must not land either", other, got)
+	}
+
+	// A take with a hold record: the lowest free seats, mirrored, reported.
+	ack, err := client.Apply(ctx, []Mutation{
+		RemoveIfPresent(taken, 5),                 // row 0: frees seat 5
+		TakeFirstAbsentInto(taken, 0, 9, 4, hold), // row 1
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := map[int][]uint64{1: {0, 1, 2, 4}}; !reflect.DeepEqual(ack.Taken, want) {
+		t.Fatalf("Ack.Taken = %v, want %v", ack.Taken, want)
+	}
+	if got := ordinalsOf(ctx, t, client, hold); !reflect.DeepEqual(got, []uint64{0, 1, 2, 4}) {
+		t.Fatalf("hold key = %v", got)
+	}
+
+	// Too few free seats fails the take's row.
+	_, err = client.Apply(ctx, []Mutation{TakeFirstAbsent(taken, 0, 9, 6)})
+	if !errors.As(err, &failed) || !reflect.DeepEqual(failed.Rows, []int{0}) {
+		t.Fatalf("Apply = %v; want a PreconditionError naming row 0", err)
+	}
+}

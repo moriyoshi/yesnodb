@@ -164,6 +164,7 @@ yesno/
       events.rs                 # lifecycle ordering, correlation, panic isolation, unexpected drop
       bignum_oracle.rs          # arbitrary-precision arithmetic vs num-bigint; the OrdSet boundary
       crash_acknowledged.rs     # a commit that returned Ok survives a crash taken mid-flight
+      conditional_writes.rs     # insert_if_absent / remove_if_present / take_first_absent, route masks
       crash_matrix.rs           # M3 gate: torn superblocks, WAL truncation at every byte
       concurrency.rs            # the only multi-writer coverage: group commit, watermark
       invariants.rs             # I2-I7 asserted directly rather than assumed
@@ -1037,6 +1038,10 @@ Keys hash to one of `VSHARDS = 256` **virtual** shards. All chunks of one key li
 The `vshard -> shard` map is **persisted**, in an A/B'd `MANIFEST` beside the shard files that also carries the database identity and the shard count.
 
 It was `vshard_of(key) % shards.len()` until 2026-08-28, and the entry describing that called it "harmless in v1, where the shard count is fixed at open". Nothing fixed it: reopening a 4-shard database with 8 returned **31 of 64 keys**, with 3 returned 14 — silently, because the count was part of the routing function and the request was never checked against what was there. The count now comes from the MANIFEST and `DbOptions::shards` is a *creation* parameter.
+
+**Routing is `map[vshard_of(key & route_mask)]`** ( since 2026-12-01 ). `Manifest::route_mask` is all ones by default, which routes by the whole key exactly as before. A narrower mask, set at creation through `DbOptions::route_mask` or yesnod's `db.shard_key_mask`, puts keys that agree on the masked bits on one shard, so a batch over them commits on one shard and pays no cross-shard sync. An external consumer measured a 3-4-shard commit at about 1.7x a single-shard one unloaded and 2x at 64 workers. The cost is balance: everything agreeing on the mask shares one lock and one log. A masked manifest is written as format v3, with the mask after the first CRC under a second CRC, so an older binary refuses it on the version instead of routing by the whole key and finding nothing. A default-mask manifest is still written as v2, byte for byte. Every routing site goes through `Manifest::shard_of_key`, so the mask cannot be applied by some and forgotten by others.
+
+**Conditional batches** ( since 2026-12-01 ). `WriteBatch::insert_if_absent`, `remove_if_present` and `take_first_absent` make a batch all or nothing. Their conditions are judged against the state before the batch, read under the participant shards' write locks, before a version is assigned. Any failure releases the locks and returns `CodecError::PreconditionFailed { rows }`, naming every failed row; nothing is applied and no version is taken. A take's ordinals are unknown until then, so a conditional batch locks first and plans after; every other batch keeps planning outside the locks. Over Flight these are mutation operations 5, 6 and 7, `FEATURE_CONDITIONAL_APPLY`; a failure is `FAILED_PRECONDITION` with the rows in the `yesno-failed-rows-bin` trailer, and a take's choices follow the acknowledgement's sixteen bytes.
 
 There are three routing sites, not one — `Db::shard_of`, `WriteBatch::commit`, and `Snapshot::shard_index` — and all three must go through the map. Fixing only the accessor left the write and read paths recomputing the modulo for a day. Two sites computing the *same wrong* answer round-trip perfectly, so no read-back can see it; the test observes which shard's WAL actually grew.
 

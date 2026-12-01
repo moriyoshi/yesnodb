@@ -87,6 +87,46 @@ portable Roaring file -- builds batches with `ContainerBatchBuilder` and sends
 them through `ApplyContainers`. The builder and the batches own Arrow memory:
 release each batch, and release the builder when done with it.
 
+## Conditional writes
+
+`Apply` can make a batch all or nothing. `InsertIfAbsent(key, ordinal)` and
+`RemoveIfPresent(key, ordinal)` hold only if the ordinal is absent or present
+before the batch runs. `TakeFirstAbsent(key, lo, hi, n)` inserts the `n` lowest
+ordinals in `lo..=hi` that are absent from `key`, and `TakeFirstAbsentInto`
+also inserts them into a second key, a hold record for example. If any row
+fails, nothing in the batch is applied, on any shard, and `Apply` returns a
+`*PreconditionError` naming every failed row by its index in the slice:
+
+```go
+if ok, _ := client.Supports(ctx, yesnodb.FeatureConditionalApply); !ok {
+	log.Fatal("server predates conditional writes")
+}
+ack, err := client.Apply(ctx, []yesnodb.Mutation{
+	yesnodb.InsertIfAbsent(sold, 17),                         // row 0
+	yesnodb.TakeFirstAbsentInto(sold, 100, 199, 4, holdKey), // row 1
+})
+var failed *yesnodb.PreconditionError
+switch {
+case errors.As(err, &failed):
+	log.Printf("rows %v did not hold; nothing was written", failed.Rows)
+case err != nil:
+	log.Fatal(err)
+default:
+	log.Printf("took %v", ack.Taken[1]) // the four seats chosen, ascending
+}
+```
+
+A take sees the batch's earlier rows, so it never chooses an ordinal that a
+preceding insert into the same key already claims. A take that finds fewer than
+`n` absent ordinals fails its row. Conditions are judged under the shards'
+write locks before the commit takes its version, so two batches racing for the
+same ordinal cannot both succeed.
+
+Batches over keys on one shard commit faster than batches spanning several. A
+database created with `db.shard_key_mask` routes keys by the masked bits only,
+so keys that agree on them, for example all the keys of one event, share a
+shard.
+
 ## Consistency and streaming
 
 `PrepareKey`, `PrepareQuery`, and `PrepareQueryAt` return a `QueryInfo` whose

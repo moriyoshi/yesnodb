@@ -59,6 +59,12 @@ FEATURE_WRITE_TRANSACTIONS = 1 << 1
 #: unchecked call fails rather than misapplying -- but it fails per batch, after
 #: some have already committed.
 FEATURE_CONTAINER_PUT = 1 << 2
+#: Conditional operations in an apply: insert-if-absent, remove-if-present and
+#: take-first-absent, all or nothing across the batch.
+#:
+#: Declared so this client can name every bit the server advertises. Only the Go
+#: client can send these operations so far.
+FEATURE_CONDITIONAL_APPLY = 1 << 3
 
 TokenProvider: TypeAlias = str | Callable[[], str]
 PemSource: TypeAlias = bytes | bytearray | memoryview | str | os.PathLike[str]

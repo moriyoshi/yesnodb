@@ -1160,7 +1160,17 @@ fn readers_are_correct_while_a_checkpoint_syncs() {
         })
         .collect();
 
-    thread::sleep(std::time::Duration::from_millis(1500));
+    // Run until the work the assertions below demand has been done, not for a
+    // fixed time. A fixed 1.5 s gave 12-18 checkpoints with the whole binary
+    // running and 5 under the gate's load ( measured 2026-12-01 ), which
+    // failed `c > 5` on a busy machine with nothing wrong. The deadline only
+    // stops a wedged writer hanging the suite; the assertions are unchanged.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while (ckpts.load(Ordering::Relaxed) <= 10 || reads.load(Ordering::Relaxed) <= 100)
+        && std::time::Instant::now() < deadline
+    {
+        thread::sleep(std::time::Duration::from_millis(20));
+    }
     stop.store(true, Ordering::Relaxed);
     writer.join().unwrap();
     for r in readers {
