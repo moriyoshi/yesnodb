@@ -139,8 +139,14 @@ def main():
         found = re.search(r"^ARG RUST_VERSION=([\d.]+)", read(rel), re.M)
         if found:
             checked += 1
-            if found.group(1) != floor:
-                bad.append((rel, floor, found.group(1)))
+            # The floor's own minor, at or above the floor: since 2026-12-01 the
+            # manifests promise `1.100` and the images pin the exact `1.100.1`.
+            # A different minor is the drift this exists to catch, in either
+            # direction: below breaks the build, above quietly tests a newer
+            # compiler than the one promised.
+            same_minor = version_tuple(found.group(1))[:2] == version_tuple(floor)[:2]
+            if not (same_minor and at_least(found.group(1), floor)):
+                bad.append((rel, f"{floor}.x", found.group(1)))
 
     # 3. The MODULE.bazel toolchain. This one must be at or ABOVE the floor
     #    rather than equal to it, because rules_rust needs a full patch version

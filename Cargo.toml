@@ -10,9 +10,12 @@ default-members = ["yesno-core", "yesno-arrow"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-# The workspace promises Rust 1.98, raised from 1.95 on 2026-10-07 for the
-# AArch64 `dotprod` intrinsics, which stabilized between 1.97.1 and 1.98.0 and
-# which the packed-integer-dot scoring kernel needs: `sdot` measures 61.7
+# The workspace promises Rust 1.100, raised from 1.98 on 2026-12-01 at the
+# maintainer's request so that the floor and the toolchain every build image and
+# Bazel use are one number, 1.100.1. No code here needs a 1.99 or 1.100 feature;
+# the binding *feature* floor is still 1.98 for the AArch64 `dotprod` intrinsics,
+# raised from 1.95 on 2026-10-07. They stabilized between 1.97.1 and 1.98.0 and
+# the packed-integer-dot scoring kernel needs them: `sdot` measures 61.7
 # multiply-accumulates a cycle against `smlal`'s 5.6, and the kernel built on it
 # scores a 1 002 235-row corpus 5.47x faster than the scalar arm with
 # bit-identical results. Reaching `sdot` through inline assembly instead was the
@@ -20,7 +23,7 @@ edition = "2021"
 # Cranelift's and Monty's floors. PostgreSQL's pgrx extension requires 1.96
 # independently and is a separate workspace. Keep the core's declared floor
 # aligned with this promise.
-rust-version = "1.98"
+rust-version = "1.100"
 # Dual, in the Rust ecosystem's convention, and inherited by every member below
 # with `license.workspace = true`. The MIT arm is the default expectation on
 # crates.io and is GPLv2-compatible, which Apache-2.0 alone is not; the Apache
@@ -43,10 +46,6 @@ thiserror = "2"
 # dominate the once-per-fault-in verification path.
 crc32c = "0.6"
 memmap2 = "0.9"
-# Only for `fallocate( FALLOC_FL_PUNCH_HOLE )`, which returns freed slab bodies to
-# the filesystem. Already in the lock file via memmap2, so this compiles nothing
-# new; it is a direct dependency so the call site does not rely on a transitive one.
-libc = "0.2"
 tracing = "0.1"
 opentelemetry = { version = "0.32", default-features = false, features = ["trace"] }
 opentelemetry_sdk = { version = "0.32", default-features = false, features = ["trace"] }

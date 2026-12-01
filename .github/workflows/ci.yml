@@ -146,9 +146,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain
-        # All workspace members promise at least Rust 1.98. The floor is set
-        # by the AArch64 `dotprod` intrinsics, which stabilized between 1.97.1
-        # and 1.98.0 -- no longer by Cranelift or Monty, which need only 1.95.
+        # All workspace members promise at least Rust 1.100 ( 2026-12-01 ). The
+        # feature floor is still 1.98, for the AArch64 `dotprod` intrinsics; the
+        # promise was raised to match the 1.100.1 toolchain the images and Bazel
+        # use. Cranelift and Monty need only 1.95.
         # Core's floor is checked by the `msrv` job.
         run: |
           rustup toolchain install stable --profile minimal --component clippy
@@ -192,9 +193,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain
-        # All workspace members promise at least Rust 1.98. The floor is set
-        # by the AArch64 `dotprod` intrinsics, which stabilized between 1.97.1
-        # and 1.98.0 -- no longer by Cranelift or Monty, which need only 1.95.
+        # All workspace members promise at least Rust 1.100 ( 2026-12-01 ). The
+        # feature floor is still 1.98, for the AArch64 `dotprod` intrinsics; the
+        # promise was raised to match the 1.100.1 toolchain the images and Bazel
+        # use. Cranelift and Monty need only 1.95.
         # Core's floor is checked by the `msrv` job.
         run: |
           rustup toolchain install stable --profile minimal --component clippy
@@ -236,9 +238,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain
-        # All workspace members promise at least Rust 1.98. The floor is set
-        # by the AArch64 `dotprod` intrinsics, which stabilized between 1.97.1
-        # and 1.98.0 -- no longer by Cranelift or Monty, which need only 1.95.
+        # All workspace members promise at least Rust 1.100 ( 2026-12-01 ). The
+        # feature floor is still 1.98, for the AArch64 `dotprod` intrinsics; the
+        # promise was raised to match the 1.100.1 toolchain the images and Bazel
+        # use. Cranelift and Monty need only 1.95.
         # Core's floor is checked by the `msrv` job.
         run: |
           rustup toolchain install stable --profile minimal --component clippy
@@ -307,9 +310,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain
-        # All workspace members promise at least Rust 1.98. The floor is set
-        # by the AArch64 `dotprod` intrinsics, which stabilized between 1.97.1
-        # and 1.98.0 -- no longer by Cranelift or Monty, which need only 1.95.
+        # All workspace members promise at least Rust 1.100 ( 2026-12-01 ). The
+        # feature floor is still 1.98, for the AArch64 `dotprod` intrinsics; the
+        # promise was raised to match the 1.100.1 toolchain the images and Bazel
+        # use. Cranelift and Monty need only 1.95.
         # Core's floor is checked by the `msrv` job.
         run: |
           rustup toolchain install stable --profile minimal --component clippy
@@ -434,19 +438,19 @@ jobs:
         run: python3 scripts/check-unwired.py
 
   msrv:
-    name: msrv (workspace builds at 1.98)
+    name: msrv (workspace builds at 1.100)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Install 1.98
+      - name: Install 1.100
         run: |
-          rustup toolchain install 1.98 --profile minimal
-          rustc +1.98 --version
+          rustup toolchain install 1.100 --profile minimal
+          rustc +1.100 --version
       - name: Check the Cargo workspace at its minimum
-        run: cargo +1.98 check --workspace --all-targets --all-features
+        run: cargo +1.100 check --workspace --all-targets --all-features
       - name: Check the standalone C ABI at its minimum
-        run: cargo +1.98 check --manifest-path yesno-c/Cargo.toml --all-targets
+        run: cargo +1.100 check --manifest-path yesno-c/Cargo.toml --all-targets
 
   lean-core:
     name: lean core (dependency guard)

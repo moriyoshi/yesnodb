@@ -469,7 +469,7 @@ Four contract points matter when touching this module:
 
 ### Fused bitmap-DAG cardinality -- `yesno-core::jit`
 
-`yesno-core` is at the workspace's Rust 1.98 floor, which since 2026-10-07 sits **above** Cranelift 0.135's 1.95 rather than being set by it -- the floor is now the AArch64 `dotprod` intrinsics'.
+`yesno-core` is at the workspace's Rust 1.100 floor ( 2026-12-01 ), which sits **above** Cranelift 0.135's 1.95 rather than being set by it. The feature that sets a floor is the AArch64 `dotprod` intrinsics, at 1.98; the promise was raised further so that it matches the 1.100.1 toolchain the images and Bazel build with.
 Its opt-in `jit` feature owns the generator; the default feature set retains
 core's five-runtime-dependency contract. Flight's separate `jit` feature enables
 it for expression-cardinality terminals; the default `server` feature uses the

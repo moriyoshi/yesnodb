@@ -22,7 +22,7 @@ description = "PostgreSQL extension for yesno: foreign data wrapper, index acces
 version = "0.1.0"
 edition = "2021"
 # pgrx 0.19 declares 1.96. That used to be *above* the workspace's 1.95 floor
-# and is now below its 1.98 one, so this is no longer the higher requirement --
+# and is now below its 1.100 one, so this is no longer the higher requirement --
 # it is kept explicit because this crate is a separate workspace whose
 # third-party floor is pgrx's, and because Bazel rather than cargo resolves its
 # first-party dependencies. The toolchain that actually compiles it is pinned in

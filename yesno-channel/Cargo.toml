@@ -18,4 +18,3 @@ description = "The yesnod plugin channel: wire format and client, with no storag
 # its descriptor, neither of which has a dependency-free spelling.
 memmap2 = "0.9"
 libc = "0.2"
-bytemuck.workspace = true

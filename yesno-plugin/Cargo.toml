@@ -2,7 +2,7 @@
 name = "yesno-plugin"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.98"
+rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 description = "The yesnod plugin channel: host, client, and a C ABI over the client."
 
