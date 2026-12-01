@@ -6604,3 +6604,256 @@ still one sync per commit. Two costs come with it:
 - **Latency:** one zero-fill of 4 MiB plus a sync, inside the append that
   crosses into a new chunk.
 - **Disk:** up to 4 MiB of zeros per shard's active file.
+
+## 2026-11-30 -- Triage of the load test's follow-up after 547a0b2
+
+The ultrafastreservation agent rebuilt yesnod at 547a0b2. The lease wedge is
+gone, `RESOURCE_EXHAUSTED` retries work, and hold p99 fell from 341 ms to 88 ms
+with WAL preallocation. Two items remain. Neither was changed here.
+
+**(A) Commit latency grows with `db.shards`.** Measured there: confirm p50 rises
+from 5.0 ms at 1 shard to 14 ms at 32. Reading the commit path found three
+mechanisms, one more than the report named:
+- **Separate syncs:** each shard's `GroupCommit` syncs alone, so commits on
+  different shards never share an `fdatasync`.
+- **Sequential syncs:** a multi-shard commit waits for its participants' syncs
+  one after another, not in parallel.
+- **Coupled visibility:** acknowledgement waits for `visible`, a consecutive
+  prefix across all shards, so every commit waits for the slowest other
+  shard's sync stream.
+
+The options range from parallel participant syncs, through one durability
+round across shards, to a shared WAL, which would be a format and replication
+change. They are recorded in TODO
+`commit-latency-grows-with-shard-count-because-each-shard-syncs-alone`. The
+first step is a harness here that reproduces the curve.
+`sync_file_range` with one flushing sync was considered and rejected: it is
+unsafe on btrfs and ZFS, where an overwrite changes metadata.
+
+**(B) A conditional multi-key write.** This is the existing
+`no-conditional-write`, now with a concrete shape and the measured cost of its
+absence: two commit rounds against PostgreSQL's one. Feasible in the engine,
+because `changed` is already computed under the participant locks before the
+version is assigned. What remains is a wire-protocol decision across five
+clients.
+
+The report's observation that yesno sold the most seats at overload, with the
+fastest reads, is noted. Nothing to do.
+
+## 2026-12-01 -- Shard-count commit latency: cooperative sync rounds, and a durability question
+
+**Reproduced first.** `.agents-workspace/tmp/shardsync` is a standalone crate
+with a path dependency on `yesno-core`. It runs 32 committers for 5 s, half
+single-key commits and half four-key batches, against 1, 2, 4 and 8 shards, on
+ext4 NVMe. Throughput went 12 807 / 11 929 / 7 467 / 5 563 commits a second,
+single-key p50 2.44 / 2.47 / 3.80 / 4.83 ms, and syncs per commit 0.06 / 0.13 /
+0.23 / 0.43. That is the external report's curve.
+
+**Three designs, measured against the same binary harness, built from both
+trees and run alternately:**
+- **A round in which waiters take any shard's sync.**
+  - At 8 shards: 9 790-10 157 commits a second, single-key p50 3.2 ms.
+  - At 1 shard: 5% slower, and 1 ms worse at p99.
+  - At 4 committers: single-key p50 2.9-3.1 ms against 1.8-1.9.
+- **A round in which each committer syncs only its own shards.**
+  - Indistinguishable from no round. Most committers' shards became dirty
+    after the round opened, so they synced directly, which is the old
+    behaviour.
+  - So the gain is the burst, and the round as a barrier, not the bookkeeping.
+- **The kept design: own shard first, then help.**
+  - At 8 shards, 32 committers: 10 461-10 705 commits a second; single-key p50
+    3.04-3.09 ms and p99 4.93-4.98 ms; four-key p99 5.17-5.29 ms.
+  - Against no round: 5 507-5 527 a second, 4.86-4.91, 9.88-9.90, and
+    11.18-11.27.
+  - At 4 committers: throughput equal; four-key p50 3.5-3.9 ms against 4.5;
+    single-key p50 2.3-2.6 ms against 1.75-1.8.
+  - At 1 committer: equal or slightly better.
+- **One shard bypasses the round,** restoring the baseline there.
+
+Syncs per commit did not change in any variant: the gain is in what each sync
+costs, consistent with the block layer merging flushes issued together. No
+threads are spawned (the `dispatch` rule), so the waiting committers are the
+parallelism.
+
+**Tests.** Two new unit tests in `wal::group`:
+- **Many committers:** 8 threads on 4 logs, each waiting for a random subset.
+  Every target is durable on return.
+- **A target cut away by recovery:** the round must return. With the cut-away
+  clause removed from `GroupCommit::covers`, it spun until a 60 s timeout
+  killed it. Restored, it passes in 0.02 s.
+
+`gate.sh`, `gate-pg.sh` and `gate-mysql.sh` passed, and clippy is clean.
+
+**A correction, and what it uncovered.** The triage of 2026-11-30 said a commit
+is acknowledged only once `visible` covers it. It is not: `commit()` returns
+once its own participants are durable. That moves the watermark coupling to
+read-your-writes, and it contradicts `wal/recover.rs`. That module argues that
+no acknowledged commit can be lost *because* acknowledgement waits for
+`visible`. Without that wait, a commit on one shard can return before a lower
+version on another shard is durable. A crash between the two then leaves a
+gap, and recovery discards the acknowledged commit above it. Not yet
+demonstrated; recorded as TODO
+`an-acknowledged-commit-can-be-discarded-by-recovery`, with a test plan and the
+two candidate fixes. It predates this change, and the rounds neither cause nor
+close it.
+
+## 2026-12-01 -- A commit that returned Ok can be lost: demonstrated, and a fix measured
+
+**The demonstration.** `db::tests::a_commit_that_returned_ok_survives_a_crash_before_a_lower_version_is_durable`
+uses a test-only hook, `wal::group::test_hold`, compiled under `cfg(test)`. It
+holds a commit after its append and before its durability wait.
+1. Commit A takes a version on shard 0 and is held.
+2. Commit B takes the next version on shard 1, syncs, and returns `Ok`.
+3. The test copies the directory at that instant and cuts shard 0's log back
+   to what was durable before A. That is what a crash leaves of bytes never
+   synced.
+4. Recovery of that image does not contain B.
+
+**The first attempt hung, and why is itself a finding.** It held A *inside*
+its sync. The sync round is a barrier, so B waited for A's round to close, and
+the two waited on each other. So the race is narrower with rounds: it needs A
+between its append and its entry into the durability wait. It is not closed,
+because a round opened by B lists A's shard as dirty, B takes only its own
+shard's sync, and B returns once that one is covered.
+
+**The fix, as an experiment.** `commit` waits for `visible >= version` before
+returning. The existing `Db::wait_visible` polls with sleeps backing off to
+2 ms, which would add its own latency. So the experiment adds
+`VersionOracle::wait_visible_blocking`, a condition variable that `advance`
+notifies under the ring lock.
+
+**The test** is rewritten around the property: B must not return while A is
+held. Then:
+- if B returns, the crash image is taken and must contain B;
+- if B is still waiting after 2 s, A is released and both must complete.
+
+It fails without the wait ("version 4 returned Ok ... discarded by recovery")
+and passes with it.
+
+**What the wait costs,** against rounds alone, measured in alternating runs
+with the same harness:
+- **32 committers, 1 shard:** about 2% throughput.
+- **32 committers, 4 shards:** 7-15% throughput.
+- **32 committers, 8 shards:** 14-24% throughput, and p99 rises from 4.7 ms to
+  8.8-9.8 ms.
+- **4 committers:** 12-15% throughput.
+- **1 committer:** unchanged.
+
+Rounds plus the wait still beat the code before rounds.
+
+**A liveness caveat** must come with the wait. A version assigned and never
+resolved, for example a panic between `oracle.begin` and `shard_durable`, would
+block every later commit. Without the wait it only stalls `visible`.
+
+The decision is the maintainer's, because it trades throughput for the
+guarantee `wal/recover.rs` and ARCHITECTURE already state.
+
+## 2026-12-01 -- Acknowledge only when visible (76f41b1), and the harness that would have caught it
+
+The maintainer chose the fix measured in the entry above. 76f41b1 shipped:
+- **The visibility wait:** `WriteBatch::commit` waits for `visible` to reach its
+  version before it returns. It uses `VersionOracle::wait_visible_blocking`, a
+  condition variable that `advance` notifies under the ring lock. The
+  oracle's ring locks became poison-tolerant.
+- **The version guard:** every way out of a commit after `oracle.begin`
+  resolves the version.
+  - **On an early `Err`:** a durable abort.
+  - **On a panic:** the guard cannot write an abort, because the WAL's locks
+    may be poisoned and a second panic while unwinding aborts the process.
+    So it fences the handle at that version (`CodecError::WritesFenced`) and
+    resolves the version in memory, so that waiters wake and report the fence
+    instead of `Ok`. New commits are refused until the database is reopened.
+  - **A failed abort record,** ignored until then, fences the same way.
+
+  Two new tests drive both paths through a misbehaving `Dispatch`. Both fail
+  with the guard disarmed.
+- **The old window test, inverted:** the test that had demonstrated the
+  visibility window (`a_returned_commit_can_be_invisible_while_an_earlier_one_is_pending`)
+  now asserts the opposite, over the same race.
+- **Docs:** ARCHITECTURE's read-your-writes section, the `wait_visible` and
+  `snapshot_at` docs, and the Flight comments now say why the old "commit
+  deliberately does not wait" stance was reversed.
+
+**Why the harness missed it.** Every crash test built its image from a stopped
+database, and none checked recovery against the `Ok`s handed out before the
+crash. The guarantee lived in `wal/recover.rs`'s prose, and a test asserted
+the opposite as intended.
+- **New test:** `tests/crash_acknowledged.rs`. Eight committers run across
+  four shards. At an unrelated instant the test reads the acknowledged set,
+  then each shard's durable end, and keeps each log only through that end.
+  Every acknowledged batch must survive, and every batch must be all or
+  nothing.
+  - **Without the wait,** it fails within the first few of its 24 rounds.
+- **QUALITY_GATE:** now requires that test for commit-path changes, and asks
+  that a guarantee stated in prose have a test that fails without it.
+
+## 2026-12-01 -- The overload regression after 76f41b1: checkpoint stampedes, not the wait
+
+**Two defects in 76f41b1.**
+- **A hanging test.** `an_abandoned_version_is_aborted_rather_than_stalling_the_watermark`
+  committed above a version it had left unresolved and expected the commit to
+  return. Under the visibility wait it never does, so `gate.sh` hung there.
+  The CI `release` run for 76f41b1 was cancelled, and nothing was published.
+  - **The fix:** the test now asserts the new contract. The commit waits while
+    the hole is open and returns once it is aborted.
+  - **The rest of the suite:** all 2 145 workspace tests passed, with none
+    hanging.
+- **A collapse under overload.** The external ultrafastreservation benchmark
+  (1 500 sessions/s/event, 4 shards, 4 CPUs) showed it: writes fell to a few
+  hundred a second after about 15 s.
+  - **Reproduced here**, with their harness on an image built from this tree:
+    50 367 to 62 222 seats sold against 547a0b2's 72 980, and confirm p99 of
+    13-20 s against 2.8 s.
+  - **The embedded overload harness did not reproduce it,** neither at 1 500
+    committers nor pinned to 4 CPUs.
+
+**The cause, from gdb stacks taken mid-collapse.** The stacks were taken from
+a helper container in yesnod's PID namespace with `SYS_PTRACE`, pointed at the
+target's sysroot. Of 512 tokio blocking threads:
+- **261** were queued in `checkpoint_staggered`, called from `enforce_policy`;
+- **155** were waiting for shard locks the running checkpoint held;
+- **60** were in `SyncRound`;
+- **34** were in the visibility wait.
+
+Server CPU fell from 420% to about 75%: idle, not busy.
+
+`enforce_policy` ran `checkpoint()` whenever a checkpoint was due, and
+checkpoints are serialized. So every committer that saw one due queued to run
+a whole checkpoint of its own, back to back. That code predates 76f41b1. What
+changed is the timing: the visibility wait and the rounds release committers
+in bursts, so hundreds evaluated the policy at the same instant.
+
+**The fix.**
+- **A due checkpoint** is left to one already running or queued
+  (`BackupBarrier::checkpoint_busy`).
+- **A stall** still waits, so the memtable bound holds. But it waits for the
+  running checkpoint, re-checks inside the slot (`checkpoint_staggered_if`),
+  and checkpoints again only if room is still needed.
+
+**Tests for the fix.**
+- **A due checkpoint while one is held:** the writer must not wait. The old
+  code made it wait.
+- **Eight writers stalled behind a held checkpoint:** must start at most three
+  checkpoints between them. The old code started eight. These are counted by
+  `CheckpointStarted` events, because a checkpoint with nothing dirty does not
+  advance the sequence `checkpoint_count_for_test` reads, and the first
+  version of this test passed against the old code for exactly that reason.
+
+**Results with their harness, same host.**
+
+| Build | Seats sold | Confirm p99 | Browse p99 | `hold_best` errors |
+|---|---|---|---|---|
+| 547a0b2 | 72 980 | 2.8 s | 0.97 s | 411 |
+| 76f41b1 | 50 367 / 51 423 / 62 222 | 13-20 s | 1.5-10.6 s | 6 434-11 422 |
+| Fixed | 72 847 / 72 386 | 2.4-3.1 s | 0.78-0.99 s | 270 / 713 |
+
+The decay from about 3 000 to 1 000 writes a second, and `hold_best`'s 30 s
+p99, appear with 547a0b2 too, so they belong to the workload.
+
+**A flake in the new crash test, fixed.** Round 15 slept 5 ms before its crash
+image. Under a loaded gate no commit had returned by then, so there was nothing
+acknowledged to check. It now waits for eight acknowledged commits first. It
+still fails without the visibility wait, in round 3.
+
+**Gates.** `gate-pg.sh` and `gate-mysql.sh` passed; `gate.sh` passed on the
+rerun.

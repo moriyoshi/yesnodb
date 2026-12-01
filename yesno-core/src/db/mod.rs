@@ -586,6 +586,12 @@ impl BackupBarrier {
             barrier: self.clone(),
         }
     }
+
+    /// A checkpoint is running, or waiting for its turn.
+    fn checkpoint_busy(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.checkpoint || state.waiting_checkpoints > 0
+    }
 }
 
 /// A short-lived exclusion against checkpoints while an atomic filesystem
@@ -2140,9 +2146,32 @@ impl Db {
         // Cheap by construction: `GroupCommit::bytes` is an atomic mirrored
         // under the log lock, not a lock taken per shard per commit.
         let wal = self.wal_bytes();
-        if policy.should_stall(dirty) || policy.should_checkpoint(dirty, wal, self.elapsed_secs()) {
-            self.checkpoint()?;
+        let stall = policy.should_stall(dirty);
+        if !stall && !policy.should_checkpoint(dirty, wal, self.elapsed_secs()) {
+            return Ok(());
         }
+        // **One checkpoint answers every writer that saw it was due.** This
+        // used to run `checkpoint()` unconditionally, and checkpoints are
+        // serialized, so every committer that crossed a threshold queued to run
+        // a whole checkpoint of its own, one after another, each holding the
+        // shard locks in turn. Under overload that was hundreds: on 2026-12-01 a
+        // stack sample of a stalled yesnod found 261 of its 512 blocking threads
+        // queued here and 155 more waiting on shard locks those checkpoints held,
+        // while throughput fell from 2 500 to a few hundred writes a second.
+        //
+        // So a soft trigger is left to a checkpoint already running or queued.
+        // A stall still waits, which is the bound this function exists for, but
+        // it waits for the running checkpoint and then re-checks, and runs
+        // another only if the first did not make room.
+        if !stall && self.inner.backup_barrier.checkpoint_busy() {
+            return Ok(());
+        }
+        let still_needed = || {
+            let dirty = self.dirty_bytes();
+            policy.should_stall(dirty)
+                || policy.should_checkpoint(dirty, self.wal_bytes(), self.elapsed_secs())
+        };
+        self.checkpoint_staggered_if(std::time::Duration::ZERO, Some(&still_needed))?;
         Ok(())
     }
 
@@ -2851,7 +2880,21 @@ impl Db {
     /// checkpoint also delays a concurrent base backup by roughly the total
     /// gap.
     pub fn checkpoint_staggered(&self, gap: std::time::Duration) -> Result<Version> {
+        self.checkpoint_staggered_if(gap, None)
+    }
+
+    /// [`Self::checkpoint_staggered`], skipped when `still_needed` says no once
+    /// this caller holds the checkpoint slot: the checkpoint it waited behind
+    /// may already have done the work. The skip returns the visible watermark.
+    fn checkpoint_staggered_if(
+        &self,
+        gap: std::time::Duration,
+        still_needed: Option<&dyn Fn() -> bool>,
+    ) -> Result<Version> {
         let _checkpoint_lease = self.inner.backup_barrier.begin_checkpoint();
+        if still_needed.is_some_and(|needed| !needed()) {
+            return Ok(self.inner.oracle.visible());
+        }
         let operation_id = events::next_operation_id();
         let watermark = self.inner.oracle.visible();
         let dirty_bytes = self.dirty_bytes() as u64;
@@ -7723,6 +7766,107 @@ mod tests {
         later.join().unwrap();
     }
 
+    /// A writer that finds a checkpoint merely *due* does not queue to run
+    /// one when one is already running: that one answers it. Until 2026-12-01
+    /// every such writer queued for a checkpoint of its own, and under overload
+    /// hundreds did, back to back.
+    #[test]
+    fn a_due_checkpoint_does_not_hold_a_writer_while_one_is_running() {
+        let dir = tmpdir("ckpt-soft-busy");
+        let db = Arc::new(
+            Db::open_with(
+                &dir,
+                DbOptions {
+                    shards: 2,
+                    policy: crate::checkpoint::CheckpointPolicy {
+                        // Always due, never a stall.
+                        interval_secs: 0,
+                        max_dirty_bytes: usize::MAX,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        db.insert(1, 1).unwrap();
+        let running = db.inner.backup_barrier.begin_checkpoint();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = {
+            let db = Arc::clone(&db);
+            std::thread::spawn(move || {
+                let _ = tx.send(db.insert(2, 2));
+            })
+        };
+        let returned = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(running);
+        assert!(
+            matches!(returned, Ok(Ok(true))),
+            "a writer waited for a checkpoint it did not need: {returned:?}"
+        );
+        writer.join().unwrap();
+    }
+
+    /// Writers stalled behind a running checkpoint re-check once it ends,
+    /// rather than each running a whole checkpoint of its own. Counted by
+    /// `CheckpointStarted` events, because a checkpoint that finds nothing
+    /// dirty does not advance the superblock's sequence and would not show in
+    /// `checkpoint_count_for_test`.
+    #[test]
+    fn stalled_writers_share_the_checkpoint_they_waited_for() {
+        #[derive(Default)]
+        struct Started(std::sync::atomic::AtomicUsize);
+        impl crate::events::CoreEventSink for Started {
+            fn publish(&self, event: CoreEvent) {
+                if matches!(event, CoreEvent::CheckpointStarted { .. }) {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let started = Arc::new(Started::default());
+        let dir = tmpdir("ckpt-stall-share");
+        let db = Arc::new(
+            Db::open_with(
+                &dir,
+                DbOptions {
+                    shards: 2,
+                    policy: crate::checkpoint::CheckpointPolicy {
+                        // Any dirty byte is a stall; a checkpoint clears it.
+                        dirty_bytes: 1,
+                        max_dirty_bytes: 1,
+                        wal_bytes: u64::MAX,
+                        interval_secs: u64::MAX,
+                        ..Default::default()
+                    },
+                    events: crate::events::Events::from_arc(started.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        db.insert(1, 1).unwrap();
+        let running = db.inner.backup_barrier.begin_checkpoint();
+        let before = started.0.load(Ordering::Relaxed);
+        let writers: Vec<_> = (0..8u64)
+            .map(|i| {
+                let db = Arc::clone(&db);
+                std::thread::spawn(move || db.insert(100 + i, i).unwrap())
+            })
+            .collect();
+        // Let every writer reach the stall before the checkpoint ends.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        drop(running);
+        for w in writers {
+            assert!(w.join().unwrap());
+        }
+        let ran = started.0.load(Ordering::Relaxed) - before;
+        assert!(
+            (1..=3).contains(&ran),
+            "eight stalled writers ran {ran} checkpoints; each should have re-checked \
+             after the one before it, and most found nothing left to do"
+        );
+    }
+
     #[test]
     fn a_checkpoint_advances_the_store_sequence() {
         let dir = tmpdir("ckpt-advances-seq");
@@ -7829,14 +7973,16 @@ mod tests {
     #[test]
     fn an_abandoned_version_is_aborted_rather_than_stalling_the_watermark() {
         let dir = tmpdir("abort");
-        let db = Db::open_with(
-            &dir,
-            DbOptions {
-                shards: 1,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let db = Arc::new(
+            Db::open_with(
+                &dir,
+                DbOptions {
+                    shards: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
 
         db.insert(1, 10).unwrap();
         let before = db.visible();
@@ -7851,13 +7997,35 @@ mod tests {
 
         // A later commit cannot become visible while the hole is open — that is
         // the prefix rule, and it is why this must be resolved rather than left.
-        db.insert(2, 20).unwrap();
+        // Since 2026-12-01 it does not return either: `commit` acknowledges only
+        // once its version is visible. So it runs on a thread, and must still
+        // be waiting while the hole is open.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let later = {
+            let db = Arc::clone(&db);
+            std::thread::spawn(move || {
+                let _ = tx.send(db.insert(2, 20));
+            })
+        };
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "a commit above an unresolved version returned before it was visible"
+        );
         assert!(
             db.visible() < orphan,
             "the watermark must stall at the hole, not step over it"
         );
 
         db.abort_version(orphan, &[0]);
+        let returned = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("aborting the hole did not release the commit above it");
+        assert!(
+            returned.unwrap(),
+            "the commit above the hole was not applied"
+        );
+        later.join().unwrap();
 
         assert!(
             db.visible() > orphan,

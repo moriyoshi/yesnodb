@@ -154,6 +154,18 @@ fn every_acknowledged_commit_survives_a_crash_taken_mid_flight() {
             })
             .collect();
 
+        // Some commits acknowledged first, then a varying delay: a fixed sleep
+        // alone was too short under a loaded gate, where the first commits each
+        // zero-fill and sync a fresh log before returning, and round 15's 5 ms
+        // left nothing acknowledged to check.
+        let started = std::time::Instant::now();
+        while acked.lock().unwrap().len() < 8 {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(60),
+                "round {round}: no commit was acknowledged within a minute"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         std::thread::sleep(std::time::Duration::from_millis(5 + (round * 7) % 35));
         let acked_before = acked.lock().unwrap().clone();
         let ends = db.wal_durable_ends_for_test();
