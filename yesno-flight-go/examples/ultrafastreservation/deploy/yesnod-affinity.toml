@@ -1,0 +1,28 @@
+# yesnod for the ufr benchmark. Everything not listed is the upstream default
+# (see yesno-server/dist/yesnod.example.toml in this repository). Every acknowledged
+# commit is fsynced (group commit); there is no knob to relax that.
+[server]
+role     = "leader"
+data_dir = "/var/lib/yesno"
+
+[server.flight]
+# Non-loopback without TLS: yesnod is started with --insecure (benchmark only).
+listen = "0.0.0.0:50051"
+
+[server.metrics]
+listen = "0.0.0.0:9750"
+
+[db]
+# Keys are hashed onto shards; commits on different shards proceed in parallel,
+# but each shard has its own WAL and fsync stream. Measured on the test box
+# (onsale-spike, direct): at 300 sessions/s/event, 1 shard gave the lowest
+# latency (confirm p50 5.0 ms vs 14 ms with 32) because one group commit covers
+# more writers; at 1500 sessions/s/event, 4 shards sold ~24% more seats than 1.
+# 4 is the best compromise across both. Fixed at database creation.
+shards      = 4
+commit_ring = 8192
+# Shard affinity (yesno >= d1cecdb): route by the event bits of
+# kind:8 | event:24 | sub:32, so every key of an event shares a shard and each
+# hold, confirm and release commits on one shard. Creation-only; older yesnod
+# refuses a database created with a mask.
+shard_key_mask = "0x00ffffff00000000"

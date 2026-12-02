@@ -1,0 +1,63 @@
+=== yesno (direct) ===
+ Network ufr_default Creating 
+ Network ufr_default Created 
+ Volume ufr_yesnodata Creating 
+ Volume ufr_yesnodata Created 
+ Container ufr-yesno-1 Creating 
+ Container ufr-yesno-1 Created 
+ Container ufr-yesno-1 Starting 
+ Container ufr-yesno-1 Started 
+ Container ufr-yesno-1 Waiting 
+ Container ufr-yesno-1 Healthy 
+time=2026-12-02T03:16:18.594+09:00 level=INFO msg=reset backend=yesno seats=197989 took=1ms
+time=2026-12-02T03:16:18.595+09:00 level=INFO msg=run backend=yesno mode=direct scenario=hot-seat peak=1500 duration=20s events=5
+time=2026-12-02T03:16:23.597+09:00 level=INFO msg=progress t=5s ops="browse=2519/s p99=3.379ms confirm=1138/s p99=5.295ms hold_best=1188/s p99=5.943ms hold_pick=17399/s p99=3.621ms release=68/s p99=5.023ms sweep=2/s p99=806µs"
+time=2026-12-02T03:16:28.597+09:00 level=INFO msg=progress t=10s ops="browse=2506/s p99=2.907ms confirm=881/s p99=4.947ms hold_best=1860/s p99=4.899ms hold_pick=17937/s p99=3.027ms release=60/s p99=4.863ms sweep=2/s p99=1.692ms"
+time=2026-12-02T03:16:33.596+09:00 level=INFO msg=progress t=15s ops="browse=2511/s p99=2.647ms confirm=837/s p99=4.807ms hold_best=1911/s p99=4.623ms hold_pick=17873/s p99=2.755ms release=56/s p99=4.811ms sweep=1/s p99=1.692ms"
+time=2026-12-02T03:16:38.596+09:00 level=INFO msg=progress t=20s ops="browse=2549/s p99=2.563ms confirm=884/s p99=4.723ms hold_best=1842/s p99=4.503ms hold_pick=17926/s p99=2.617ms release=60/s p99=4.507ms sweep=2/s p99=63.647ms"
+time=2026-12-02T03:16:41.588+09:00 level=INFO msg="arrivals done; draining" arrivals=149814 dropped=0 elapsed=23s
+
+== yesno (direct) — hot-seat, 37s wall ==
+op                ok  conflict   error       p50       p99     p99.9       max
+browse         50435         0       0     490µs   2.563ms   4.243ms  11.831ms
+confirm        20190         0       0   2.327ms   4.703ms   5.859ms   8.839ms
+hold_best      22411     11602       0   1.901ms   4.503ms   8.743ms  31.295ms
+hold_pick       4527    351167       0     363µs   2.617ms   5.291ms  36.735ms
+release         1332         0       0   2.327ms   4.507ms   5.943ms   6.279ms
+sweep             45         0       0     513µs  63.647ms  63.647ms  63.647ms
+arrivals=149814 dropped=0 retries=0 sold=53705 verify=true
+time=2026-12-02T03:16:55.943+09:00 level=INFO msg="wrote result" path=results/scen-d1cecdb-q/hot-seat/hot-seat-yesno-direct.json
+=== postgres (direct) ===
+ Network ufr_default Creating 
+ Network ufr_default Created 
+ Volume ufr_pgdata Creating 
+ Volume ufr_pgdata Created 
+ Container ufr-postgres-1 Creating 
+ Container ufr-postgres-1 Created 
+ Container ufr-postgres-1 Starting 
+ Container ufr-postgres-1 Started 
+ Container ufr-postgres-1 Waiting 
+ Container ufr-postgres-1 Healthy 
+time=2026-12-02T03:17:00.281+09:00 level=INFO msg=reset backend=postgres seats=197989 took=865ms
+time=2026-12-02T03:17:00.282+09:00 level=INFO msg=run backend=postgres mode=direct scenario=hot-seat peak=1500 duration=20s events=5
+time=2026-12-02T03:17:05.285+09:00 level=INFO msg=progress t=5s ops="browse=734/s p99=3.969023s confirm=59/s p99=3.315711s hold_best=255/s p99=3.880959s hold_pick=1774/s p99=3.844095s release=4/s p99=2.179071s sweep=0/s p99=2.662399s"
+time=2026-12-02T03:17:10.285+09:00 level=INFO msg=progress t=10s ops="browse=747/s p99=8.040447s confirm=103/s p99=7.401471s hold_best=254/s p99=7.999487s hold_pick=1895/s p99=7.892991s release=6/s p99=6.017023s sweep=0/s p99=2.662399s"
+time=2026-12-02T03:17:15.285+09:00 level=INFO msg=progress t=15s ops="browse=748/s p99=11.984895s confirm=90/s p99=11.427839s hold_best=295/s p99=12.124159s hold_pick=1937/s p99=12.001279s release=6/s p99=11.968511s sweep=0/s p99=2.662399s"
+time=2026-12-02T03:17:20.286+09:00 level=INFO msg=progress t=20s ops="browse=762/s p99=16.556031s confirm=120/s p99=15.777791s hold_best=276/s p99=16.089087s hold_pick=2207/s p99=16.351231s release=8/s p99=16.515071s sweep=0/s p99=2.662399s"
+time=2026-12-02T03:17:25.284+09:00 level=INFO msg=progress t=25s ops="browse=743/s p99=21.266431s confirm=144/s p99=20.135935s hold_best=308/s p99=20.873215s hold_pick=2594/s p99=20.807679s release=10/s p99=19.464191s sweep=0/s p99=2.662399s"
+time=2026-12-02T03:17:30.293+09:00 level=INFO msg=progress t=30s ops="browse=894/s p99=26.476543s confirm=217/s p99=25.690111s hold_best=473/s p99=26.099711s hold_pick=4104/s p99=25.821183s release=13/s p99=24.969215s sweep=0/s p99=2.662399s"
+time=2026-12-02T03:17:35.283+09:00 level=INFO msg=progress t=35s ops="browse=1461/s p99=30.015487s confirm=443/s p99=30.015487s hold_best=890/s p99=30.015487s hold_pick=8581/s p99=30.015487s release=28/s p99=30.015487s sweep=0/s p99=28.311551s"
+time=2026-12-02T03:17:40.283+09:00 level=INFO msg=progress t=40s ops="browse=994/s p99=30.015487s confirm=755/s p99=30.015487s hold_best=1234/s p99=30.015487s hold_pick=15488/s p99=30.015487s release=50/s p99=30.015487s sweep=0/s p99=28.311551s"
+time=2026-12-02T03:17:45.007+09:00 level=INFO msg="arrivals done; draining" arrivals=149785 dropped=42472 elapsed=45s
+
+== postgres (direct) — hot-seat, 58s wall ==
+op                ok  conflict   error       p50       p99     p99.9       max
+browse         32309         0    3651 15.466495s 30.015487s 30.015487s 30.015487s
+confirm        10811      2605     508 3.577855s 30.015487s 30.015487s 30.015487s
+hold_best      14792      5687    1230 7.999487s 30.015487s 30.015487s 30.015487s
+hold_pick       3838    224344    9249 4.997119s 30.015487s 30.015487s 30.015487s
+release          869        25      30 3.368959s 30.015487s 30.015487s 30.015487s
+sweep             10         0       0   5.675ms 28.311551s 28.311551s 28.311551s
+arrivals=149785 dropped=42472 retries=0 sold=28742 verify=true
+time=2026-12-02T03:17:58.678+09:00 level=INFO msg="wrote result" path=results/scen-d1cecdb-q/hot-seat/hot-seat-postgres-direct.json
+wrote results/scen-d1cecdb-q/hot-seat/report.html and results/scen-d1cecdb-q/hot-seat/summary.md

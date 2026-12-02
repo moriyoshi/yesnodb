@@ -1,0 +1,47 @@
+# Tuned server settings, layered over compose.yaml:
+#
+#   UFR_COMPOSE_OVERRIDE=deploy/compose.tuned.yaml scripts/bench.sh ...
+#
+# Durability is unchanged: every commit is still fsynced. Only settings that
+# measurably helped this workload are here (see "Tuning PostgreSQL and MySQL"
+# in the README); the schema-side changes are client options
+# (UFR_SQL_AVAIL=counter, UFR_MYSQL_MODE=proc).
+services:
+  postgres:
+    command:
+      - postgres
+      - -c
+      - max_connections=400
+      - -c
+      - shared_buffers=2GB
+      - -c
+      - effective_cache_size=4GB
+      - -c
+      - synchronous_commit=on
+      - -c
+      - fsync=on
+      - -c
+      - full_page_writes=on
+      - -c
+      - wal_level=minimal
+      - -c
+      - max_wal_senders=0
+      - -c
+      - max_wal_size=8GB
+      - -c
+      - checkpoint_timeout=15min
+      - -c
+      - autovacuum_vacuum_cost_limit=2000
+      # Vacuum the seat table continuously. Every status change leaves a dead
+      # tuple and a stale index entry behind (the updates cannot be HOT,
+      # since status is indexed), and the free-seat scans wade through them.
+      - -c
+      - autovacuum_naptime=1s
+      - -c
+      - autovacuum_vacuum_scale_factor=0.01
+      - -c
+      - autovacuum_vacuum_insert_scale_factor=0.01
+      - -c
+      - autovacuum_analyze_scale_factor=0.02
+      - -c
+      - autovacuum_vacuum_cost_delay=0

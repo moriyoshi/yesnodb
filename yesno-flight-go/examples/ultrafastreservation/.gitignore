@@ -1,0 +1,11 @@
+# Run output. The summaries of the four runs the README cites are checked in;
+# everything else a run writes stays local.
+/results/*
+!/results/latest/
+!/results/sweep-tuned/
+!/results/four-d1cecdb/
+!/results/scen-d1cecdb/
+/bin/
+*.db
+*.db-wal
+*.db-shm

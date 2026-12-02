@@ -150,6 +150,16 @@ endpoints, or pass a `tls.Config` through `WithTLSConfig`. `WithBearerToken` and
 `yesno-term` response metadata monotonically and sends the current floor as
 `yesno-expect-term` on later calls.
 
+## Example: ultrafastreservation
+
+[`examples/ultrafastreservation`](examples/ultrafastreservation/README.md) is a
+concert seat-reservation system built on this client, and a benchmark that
+compares yesnodb with PostgreSQL, MySQL and SQLite under overlapping on-sale
+spikes. It holds, confirms and releases seats with one conditional `Apply` each
+and checks every run against a client-side ledger. It is a separate Go module,
+because it needs database drivers this client does not, and it builds against
+the client in this directory.
+
 ## Gate
 
 From the repository root:
@@ -159,5 +169,7 @@ From the repository root:
 ```
 
 The gate checks formatting, module tidiness, `go vet`, the race detector, and a
-live round trip through the exact `yesnod` built from this checkout. Temporary
-server data stays under `.agents-workspace/tmp`.
+live round trip through the exact `yesnod` built from this checkout. It runs the
+same checks on the ultrafastreservation example, and that example's yesno
+conformance suite against the same daemon. Temporary server data stays under
+`.agents-workspace/tmp`.

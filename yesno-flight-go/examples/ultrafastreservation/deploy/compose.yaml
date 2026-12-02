@@ -1,0 +1,95 @@
+# One database at a time: `docker compose --profile <backend> up -d`.
+# Every DB container gets the same CPU and memory budget and a named volume of
+# the same type, and every one fsyncs each commit.
+name: ufr
+
+x-limits: &limits
+  cpus: "${UFR_DB_CPUS:-4}"
+  mem_limit: "${UFR_DB_MEM:-8g}"
+
+services:
+  postgres:
+    profiles: [postgres]
+    image: postgres:17
+    <<: *limits
+    shm_size: 1g
+    environment:
+      POSTGRES_USER: ufr
+      POSTGRES_PASSWORD: ufr
+      POSTGRES_DB: ufr
+    command:
+      - postgres
+      - -c
+      - max_connections=400
+      - -c
+      - shared_buffers=2GB
+      - -c
+      - effective_cache_size=4GB
+      - -c
+      - synchronous_commit=on
+      - -c
+      - fsync=on
+      - -c
+      - full_page_writes=on
+      - -c
+      - wal_level=minimal
+      - -c
+      - max_wal_senders=0
+      - -c
+      - max_wal_size=8GB
+      - -c
+      - checkpoint_timeout=15min
+      - -c
+      - autovacuum_vacuum_cost_limit=2000
+    ports: ["${UFR_PG_PORT:-55432}:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "ufr"]
+      interval: 2s
+      retries: 60
+
+  mysql:
+    profiles: [mysql]
+    image: mysql:8.4
+    <<: *limits
+    environment:
+      MYSQL_ROOT_PASSWORD: ufr
+      MYSQL_DATABASE: ufr
+      MYSQL_USER: ufr
+      MYSQL_PASSWORD: ufr
+    command:
+      - --disable-log-bin
+      - --max-connections=600
+      - --innodb-buffer-pool-size=2G
+      - --innodb-redo-log-capacity=4G
+      - --innodb-flush-log-at-trx-commit=1
+      - --innodb-flush-method=O_DIRECT
+      - --transaction-isolation=READ-COMMITTED
+      - --skip-name-resolve
+    ports: ["${UFR_MYSQL_PORT:-53306}:3306"]
+    volumes: [mysqldata:/var/lib/mysql]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-pufr"]
+      interval: 2s
+      retries: 90
+
+  yesno:
+    profiles: [yesno]
+    image: ${UFR_YESNOD_IMAGE:-ufr-yesnod:local}
+    <<: *limits
+    command: ["--config", "/etc/yesno/yesnod.toml", "--insecure"]
+    ports: ["${UFR_YESNO_PORT:-50051}:50051", "${UFR_YESNO_METRICS_PORT:-59750}:9750"]
+    volumes:
+      - yesnodata:/var/lib/yesno
+      # UFR_YESNOD_CONFIG=yesnod-affinity.toml routes each event to one shard.
+      - ./${UFR_YESNOD_CONFIG:-yesnod.toml}:/etc/yesno/yesnod.toml:ro
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/yesno", "--endpoint", "http://127.0.0.1:9750", "healthz"]
+      interval: 1s
+      start_period: 1s
+      retries: 60
+
+volumes:
+  pgdata:
+  mysqldata:
+  yesnodata:

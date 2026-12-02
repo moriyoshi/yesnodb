@@ -7,7 +7,8 @@
 #
 # A recursive scan from the root finds the four Cargo lockfiles ( the workspace,
 # `yesno-c`, `yesno-pg` and `yesno-core/fuzz` ), `yesno-flight-python/uv.lock`
-# and `yesno-flight-go/go.mod`. It cannot see two things, and neither is
+# `yesno-flight-go/go.mod` and the ultrafastreservation example's `go.mod` under
+# it. It cannot see two things, and neither is
 # covered anywhere else:
 #
 # * What Bazel pins in `MODULE.bazel.lock`: the PostgreSQL, MySQL, Arrow and

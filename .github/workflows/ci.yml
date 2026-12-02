@@ -523,7 +523,11 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: yesno-flight-go/go.mod
-          cache-dependency-path: yesno-flight-go/go.sum
+          # The client and the ultrafastreservation example are separate modules,
+          # and `yesno-flight-go/gate.sh` builds and tests both.
+          cache-dependency-path: |
+            yesno-flight-go/go.sum
+            yesno-flight-go/examples/ultrafastreservation/go.sum
 
       - name: Install Rust toolchain
         run: rustup toolchain install stable --profile minimal && rustup default stable

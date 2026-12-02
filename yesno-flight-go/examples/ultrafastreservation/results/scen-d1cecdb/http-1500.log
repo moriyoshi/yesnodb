@@ -1,0 +1,59 @@
+=== yesno (http) ===
+ Network ufr_default Creating 
+ Network ufr_default Created 
+ Volume ufr_yesnodata Creating 
+ Volume ufr_yesnodata Created 
+ Container ufr-yesno-1 Creating 
+ Container ufr-yesno-1 Created 
+ Container ufr-yesno-1 Starting 
+ Container ufr-yesno-1 Started 
+ Container ufr-yesno-1 Waiting 
+ Container ufr-yesno-1 Healthy 
+time=2026-12-02T03:19:30.111+09:00 level=INFO msg=reset backend=yesno seats=197989 took=1ms
+time=2026-12-02T03:19:30.114+09:00 level=INFO msg=run backend=yesno mode=http scenario=onsale-spike peak=1500 duration=20s events=5
+time=2026-12-02T03:19:35.114+09:00 level=INFO msg=progress t=5s ops="browse=620/s p99=1.897ms confirm=470/s p99=4.503ms hold_best=1031/s p99=4.559ms hold_pick=1285/s p99=3.989ms release=30/s p99=4.247ms"
+time=2026-12-02T03:19:40.114+09:00 level=INFO msg=progress t=10s ops="browse=1307/s p99=3.151ms confirm=1763/s p99=5.763ms hold_best=2567/s p99=5.351ms hold_pick=2917/s p99=4.223ms release=127/s p99=5.467ms"
+time=2026-12-02T03:19:45.114+09:00 level=INFO msg=progress t=15s ops="browse=1024/s p99=3.047ms confirm=1892/s p99=5.715ms hold_best=2182/s p99=5.195ms hold_pick=2503/s p99=4.119ms release=129/s p99=5.467ms"
+time=2026-12-02T03:19:50.115+09:00 level=INFO msg=progress t=20s ops="browse=458/s p99=2.813ms confirm=825/s p99=5.539ms hold_best=993/s p99=5.011ms hold_pick=1201/s p99=4.031ms release=59/s p99=5.427ms"
+time=2026-12-02T03:19:52.982+09:00 level=INFO msg="arrivals done; draining" arrivals=46095 dropped=0 elapsed=23s
+
+== yesno (http) — onsale-spike, 37s wall ==
+op                ok  conflict   error       p50       p99     p99.9       max
+browse         17055         0       0     917µs   2.813ms   5.299ms   9.855ms
+confirm        25641         0       0   2.717ms   5.503ms   7.535ms  10.679ms
+hold_best      25119      8756       0   2.485ms   5.011ms   7.655ms  14.607ms
+hold_pick       8899     30639       0     875µs   4.031ms   6.403ms  11.711ms
+release         1795         0       0   2.659ms   5.271ms   8.447ms   8.935ms
+arrivals=46095 dropped=0 retries=0 sold=70602 verify=true
+time=2026-12-02T03:20:07.665+09:00 level=INFO msg="wrote result" path=results/scen-d1cecdb-q/http-1500/onsale-spike-yesno-http.json
+=== postgres (http) ===
+ Network ufr_default Creating 
+ Network ufr_default Created 
+ Volume ufr_pgdata Creating 
+ Volume ufr_pgdata Created 
+ Container ufr-postgres-1 Creating 
+ Container ufr-postgres-1 Created 
+ Container ufr-postgres-1 Starting 
+ Container ufr-postgres-1 Started 
+ Container ufr-postgres-1 Waiting 
+ Container ufr-postgres-1 Healthy 
+time=2026-12-02T03:20:12.743+09:00 level=INFO msg=reset backend=postgres seats=197989 took=806ms
+time=2026-12-02T03:20:12.746+09:00 level=INFO msg=run backend=postgres mode=http scenario=onsale-spike peak=1500 duration=20s events=5
+time=2026-12-02T03:20:17.747+09:00 level=INFO msg=progress t=5s ops="browse=582/s p99=219.903ms confirm=432/s p99=232.319ms hold_best=924/s p99=203.391ms hold_pick=1165/s p99=191.743ms release=27/s p99=227.711ms"
+time=2026-12-02T03:20:22.747+09:00 level=INFO msg=progress t=10s ops="browse=702/s p99=2.607103s confirm=638/s p99=2.504703s hold_best=1099/s p99=2.519039s hold_pick=980/s p99=2.465791s release=47/s p99=2.316287s"
+time=2026-12-02T03:20:27.748+09:00 level=INFO msg=progress t=15s ops="browse=676/s p99=4.997119s confirm=395/s p99=4.902911s hold_best=981/s p99=4.907007s hold_pick=840/s p99=4.911103s release=25/s p99=4.841471s"
+time=2026-12-02T03:20:32.749+09:00 level=INFO msg=progress t=20s ops="browse=665/s p99=7.409663s confirm=407/s p99=7.270399s hold_best=993/s p99=7.360511s hold_pick=878/s p99=7.323647s release=27/s p99=7.167999s"
+time=2026-12-02T03:20:37.747+09:00 level=INFO msg=progress t=25s ops="browse=643/s p99=8.347647s confirm=727/s p99=8.511487s hold_best=1222/s p99=8.396799s hold_pick=1256/s p99=8.372223s release=61/s p99=8.577023s"
+time=2026-12-02T03:20:42.747+09:00 level=INFO msg=progress t=30s ops="browse=141/s p99=8.364031s confirm=2451/s p99=8.204287s hold_best=1345/s p99=8.318975s hold_pick=2759/s p99=8.212479s release=163/s p99=8.421375s"
+time=2026-12-02T03:20:43.093+09:00 level=INFO msg="arrivals done; draining" arrivals=46096 dropped=0 elapsed=30s
+
+== postgres (http) — onsale-spike, 44s wall ==
+op                ok  conflict   error       p50       p99     p99.9       max
+browse         17056         0       0 3.833855s 8.364031s 9.437183s 10.895359s
+confirm        25350         0       0 2.035711s 8.204287s 9.314303s 11.214847s
+hold_best      25180      7651       0 3.733503s 8.318975s 9.404415s 11.124735s
+hold_pick       8434     30967       0 2.844671s 8.212479s 9.363455s 11.788287s
+release         1774         0       0 2.347007s 8.421375s 9.273343s 11.247615s
+arrivals=46096 dropped=0 retries=0 sold=69886 verify=true
+time=2026-12-02T03:20:56.695+09:00 level=INFO msg="wrote result" path=results/scen-d1cecdb-q/http-1500/onsale-spike-postgres-http.json
+wrote results/scen-d1cecdb-q/http-1500/report.html and results/scen-d1cecdb-q/http-1500/summary.md

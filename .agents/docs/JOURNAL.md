@@ -7411,3 +7411,63 @@ commit-handoff prototype, with no change to the engine.
   release yesnod, and the deployment guide describes the feature.
 - **Not added:** jemalloc. It needs `configure` and `make`, and fixes the
   page size at build time; add it the same way if someone asks.
+
+## 2026-12-02 -- The ultrafastreservation benchmark joins the repository
+
+The benchmark is now at `yesno-flight-go/examples/ultrafastreservation/`. It
+was imported at the user's request from the external project, which had no
+history to carry over.
+
+**Why there.** The repository keeps examples inside the component they
+exercise, as with `yesno-core/examples/`, and this is a Go program built on
+the Go client.
+- **Nested module:** it stays its own module (`ultrafastreservation`, with
+  `replace ... => ../..`), because it needs database drivers the client does
+  not. Being nested, it is invisible to the client's `./...`.
+- **No new gate:** the client's gate and CI job cover it. A top-level
+  `examples/` would have needed a gate of its own, and `check-gate-parity.py`'s
+  pattern matches a `gate.sh` only one directory deep, so that gate would never
+  have been compared.
+
+**Left out.** `bin/` (110 MB), `.claude/`, local SQLite files, and all of
+`results/` except the `summary.md` and `report.html` of `latest`,
+`sweep-tuned` and `four-d1cecdb`, plus `scen-d1cecdb`'s logs. Its
+`.gitignore` admits exactly those. The README says which cited runs are
+absent and that their figures are quoted as measured.
+
+**Changed in the import.**
+- **Paths:** the four `../yesno` references (the README link and image-build
+  command, and both yesnod TOML comments) and `go.mod`'s `replace`.
+- **Markers:** the repository's no-emoji rule. `cmd/report` printed check and
+  cross marks into its HTML and Markdown, the README tables carried them, and
+  so did the kept reports. All now say `passed` / `failed` / `yes` / `no`, and
+  the diagram's arrowheads are `>` and `<`.
+
+**Wiring.**
+- **The gate:** `yesno-flight-go/gate.sh` runs `go mod tidy -diff`, `go vet`
+  and `go test -race` in the example, and `bash -n` on its two run scripts.
+  It then starts the debug yesnod it already builds on a free loopback port
+  and runs the example's yesno conformance suite against it. `gofmt -l .`
+  already reached the example, since gofmt walks directories.
+- **CI:** the Go job's cache key includes the example's `go.sum`.
+- **osv-scanner:** its recursive scan finds the example's `go.mod`, and its
+  header comment now names it.
+- **Bazel:** has no BUILD file there and ignores it.
+- **`check-unwired.py`:** passes once the files are tracked. `bench.sh` is
+  called by `sweep.sh`, and `sweep.sh` by the gate's syntax check.
+- **Not checked:** `govulncheck` against the example's dependencies. Fetching
+  and running it from the network was refused by the permission classifier,
+  so the first osv-scanner run after the push is the check.
+
+**A client race the new gate run exposed.** `TestBearerRolesAndLeadershipFence`
+failed 1 run in 30 with `reader insert code = Unknown, EOF`.
+- **Cause:** a server that rejects a DoPut early ends the stream while the
+  client may still be sending. gRPC then returns `io.EOF` from Send and keeps
+  the status for Recv. The client returned the EOF from `Write`, `Close` and
+  `CloseSend` on all three DoPut paths, so the caller's error depended on the
+  timing.
+- **Fix:** `sendFailure` reads the status from `Recv` after a send-side EOF.
+  The mutation path also passes it through `mutationFailure`, so a
+  `FAILED_PRECONDITION` still becomes `*PreconditionError`.
+- **Tests:** `dput_failure_test.go` covers the helper deterministically, and
+  the integration test passed 90 runs in 90 with the fix.

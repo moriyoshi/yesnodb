@@ -1,0 +1,55 @@
+=== yesno (direct) ===
+ Network ufr_default Creating 
+ Network ufr_default Created 
+ Volume ufr_yesnodata Creating 
+ Volume ufr_yesnodata Created 
+ Container ufr-yesno-1 Creating 
+ Container ufr-yesno-1 Created 
+ Container ufr-yesno-1 Starting 
+ Container ufr-yesno-1 Started 
+ Container ufr-yesno-1 Waiting 
+ Container ufr-yesno-1 Healthy 
+time=2026-12-02T03:18:05.196+09:00 level=INFO msg=reset backend=yesno seats=197989 took=1ms
+time=2026-12-02T03:18:05.197+09:00 level=INFO msg=run backend=yesno mode=direct scenario=sellout-race peak=1500 duration=20s events=5
+time=2026-12-02T03:18:10.198+09:00 level=INFO msg=progress t=5s ops="confirm=6139/s p99=4.915ms hold_best=7201/s p99=4.911ms hold_pick=5532/s p99=4.073ms sweep=1/s p99=1.097ms"
+time=2026-12-02T03:18:15.197+09:00 level=INFO msg=progress t=10s ops="confirm=4653/s p99=4.719ms hold_best=10650/s p99=4.387ms hold_pick=6549/s p99=3.737ms sweep=2/s p99=1.961ms"
+time=2026-12-02T03:18:20.198+09:00 level=INFO msg=progress t=15s ops="confirm=2558/s p99=13.407ms hold_best=13300/s p99=11.991ms hold_pick=6640/s p99=5.155ms sweep=2/s p99=1.961ms"
+time=2026-12-02T03:18:25.198+09:00 level=INFO msg=progress t=20s ops="confirm=1046/s p99=10.455ms hold_best=14953/s p99=5.899ms hold_pick=6721/s p99=4.045ms sweep=2/s p99=1.961ms"
+time=2026-12-02T03:18:25.512+09:00 level=INFO msg="arrivals done; draining" arrivals=149815 dropped=0 elapsed=20s
+
+== yesno (direct) — sellout-race, 37s wall ==
+op                ok  conflict   error       p50       p99     p99.9       max
+confirm        72008         0       0   2.505ms  10.455ms  98.111ms 256.895ms
+hold_best      63354    167193       0     495µs   5.899ms  78.015ms 256.255ms
+hold_pick       8654    118563       0     412µs   4.045ms  57.407ms 119.487ms
+sweep             40         0       0     593µs   1.961ms   1.961ms   1.961ms
+arrivals=149815 dropped=0 retries=0 sold=197989 verify=true
+time=2026-12-02T03:18:42.675+09:00 level=INFO msg="wrote result" path=results/scen-d1cecdb-q/sellout-race/sellout-race-yesno-direct.json
+=== postgres (direct) ===
+ Network ufr_default Creating 
+ Network ufr_default Created 
+ Volume ufr_pgdata Creating 
+ Volume ufr_pgdata Created 
+ Container ufr-postgres-1 Creating 
+ Container ufr-postgres-1 Created 
+ Container ufr-postgres-1 Starting 
+ Container ufr-postgres-1 Started 
+ Container ufr-postgres-1 Waiting 
+ Container ufr-postgres-1 Healthy 
+time=2026-12-02T03:18:46.971+09:00 level=INFO msg=reset backend=postgres seats=197989 took=820ms
+time=2026-12-02T03:18:46.972+09:00 level=INFO msg=run backend=postgres mode=direct scenario=sellout-race peak=1500 duration=20s events=5
+time=2026-12-02T03:18:51.974+09:00 level=INFO msg=progress t=5s ops="confirm=6107/s p99=56.735ms hold_best=7167/s p99=68.543ms hold_pick=5511/s p99=59.551ms sweep=1/s p99=41.535ms"
+time=2026-12-02T03:18:56.973+09:00 level=INFO msg=progress t=10s ops="confirm=4685/s p99=54.079ms hold_best=10684/s p99=54.911ms hold_pick=6575/s p99=50.111ms sweep=2/s p99=43.647ms"
+time=2026-12-02T03:19:01.973+09:00 level=INFO msg=progress t=15s ops="confirm=2557/s p99=52.127ms hold_best=13299/s p99=47.327ms hold_pick=6635/s p99=43.391ms sweep=2/s p99=43.647ms"
+time=2026-12-02T03:19:06.974+09:00 level=INFO msg=progress t=20s ops="confirm=1048/s p99=51.519ms hold_best=14955/s p99=42.623ms hold_pick=6721/s p99=39.711ms sweep=2/s p99=43.647ms"
+time=2026-12-02T03:19:07.305+09:00 level=INFO msg="arrivals done; draining" arrivals=149818 dropped=0 elapsed=20s
+
+== postgres (direct) — sellout-race, 36s wall ==
+op                ok  conflict   error       p50       p99     p99.9       max
+confirm        72015         0       0   2.619ms  51.519ms  70.463ms 149.887ms
+hold_best      63366    167176       0     447µs  42.623ms  82.751ms 205.183ms
+hold_pick       8649    118575       0     395µs  39.711ms  78.335ms 164.991ms
+sweep             40         0       0   1.289ms  43.647ms  43.647ms  43.647ms
+arrivals=149818 dropped=0 retries=0 sold=197989 verify=true
+time=2026-12-02T03:19:23.493+09:00 level=INFO msg="wrote result" path=results/scen-d1cecdb-q/sellout-race/sellout-race-postgres-direct.json
+wrote results/scen-d1cecdb-q/sellout-race/report.html and results/scen-d1cecdb-q/sellout-race/summary.md
