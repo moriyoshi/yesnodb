@@ -301,6 +301,40 @@ func commandDescriptor(command []byte) *flight.FlightDescriptor {
 	return &flight.FlightDescriptor{Type: flight.DescriptorCMD, Cmd: append([]byte(nil), command...)}
 }
 
+// sendFailure turns an error from the send side of a DoPut stream into the
+// status the server closed the stream with.
+//
+// A server that rejects a stream early, for example a reader's insert refused
+// with PermissionDenied, ends it while the client may still be sending. gRPC
+// then reports io.EOF from Send and keeps the reason for Recv. Returning the
+// EOF made the caller's error depend on a race: the status when the rejection
+// arrived after the last Send, a bare "EOF" when it arrived before. Measured at
+// 1 run in 30 of TestBearerRolesAndLeadershipFence on 2026-12-02.
+func sendFailure(stream flight.FlightService_DoPutClient, err error) error {
+	if !errors.Is(err, io.EOF) {
+		return err
+	}
+	for {
+		if _, recvErr := stream.Recv(); recvErr != nil {
+			if errors.Is(recvErr, io.EOF) {
+				return err
+			}
+			return recvErr
+		}
+	}
+}
+
+// mutationFailure maps a failed conditional Apply to *PreconditionError, with
+// the failed rows the server sent in the trailer.
+func (c *Client) mutationFailure(stream flight.FlightService_DoPutClient, err error) error {
+	if status.Code(err) == codes.FailedPrecondition {
+		if rows, ok := failedRows(stream.Trailer()); ok {
+			return &PreconditionError{Rows: rows}
+		}
+	}
+	return err
+}
+
 // Keys returns every populated key in server order.
 func (c *Client) Keys(ctx context.Context) ([]uint64, error) {
 	ctx, err := c.rpcContext(ctx)
@@ -580,14 +614,14 @@ func (c *Client) putRecordsAcked(ctx context.Context, records []arrow.RecordBatc
 	writer.SetFlightDescriptor(commandDescriptor([]byte(command)))
 	for _, record := range records {
 		if err := writer.Write(record); err != nil {
-			return Ack{}, err
+			return Ack{}, sendFailure(stream, err)
 		}
 	}
 	if err := writer.Close(); err != nil {
-		return Ack{}, err
+		return Ack{}, sendFailure(stream, err)
 	}
 	if err := stream.CloseSend(); err != nil {
-		return Ack{}, err
+		return Ack{}, sendFailure(stream, err)
 	}
 	if headers, headerErr := stream.Header(); headerErr == nil {
 		if err := c.observeHeaders(headers); err != nil {
@@ -795,14 +829,14 @@ func (c *Client) putContainers(ctx context.Context, command string, records []ar
 	writer.SetFlightDescriptor(commandDescriptor([]byte(command)))
 	for _, record := range records {
 		if err := writer.Write(record); err != nil {
-			return Ack{}, err
+			return Ack{}, sendFailure(stream, err)
 		}
 	}
 	if err := writer.Close(); err != nil {
-		return Ack{}, err
+		return Ack{}, sendFailure(stream, err)
 	}
 	if err := stream.CloseSend(); err != nil {
-		return Ack{}, err
+		return Ack{}, sendFailure(stream, err)
 	}
 	if headers, headerErr := stream.Header(); headerErr == nil {
 		if err := c.observeHeaders(headers); err != nil {
@@ -947,15 +981,15 @@ func (c *Client) putMutations(ctx context.Context, command string, mutations []M
 		err := writer.Write(record)
 		record.Release()
 		if err != nil {
-			return Ack{}, err
+			return Ack{}, c.mutationFailure(stream, sendFailure(stream, err))
 		}
 		sent += uint64(end - start)
 	}
 	if err := writer.Close(); err != nil {
-		return Ack{}, err
+		return Ack{}, c.mutationFailure(stream, sendFailure(stream, err))
 	}
 	if err := stream.CloseSend(); err != nil {
-		return Ack{}, err
+		return Ack{}, c.mutationFailure(stream, sendFailure(stream, err))
 	}
 	if headers, headerErr := stream.Header(); headerErr == nil {
 		if err := c.observeHeaders(headers); err != nil {
@@ -969,12 +1003,7 @@ func (c *Client) putMutations(ctx context.Context, command string, mutations []M
 			break
 		}
 		if err != nil {
-			if status.Code(err) == codes.FailedPrecondition {
-				if rows, ok := failedRows(stream.Trailer()); ok {
-					return Ack{}, &PreconditionError{Rows: rows}
-				}
-			}
-			return Ack{}, err
+			return Ack{}, c.mutationFailure(stream, err)
 		}
 		ack, err := decodeAck(result.AppMetadata)
 		if err != nil {
