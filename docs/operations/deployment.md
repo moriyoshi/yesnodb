@@ -103,8 +103,8 @@ request by 6-8% and per availability read by about 25%, with latency unchanged.
 It matters where the daemon is CPU-bound, for example under a container CPU
 limit near saturation. It is opt-in because it compiles a C library into the
 binary. That needs only a C compiler, as the default build does, but it is a
-further dependency of the shipped binary. The images built by the script above
-use the default allocator.
+further dependency of the shipped binary. The release images and binaries, built
+by the script above, have it enabled; a plain `cargo build` does not.
 
 ## Local Docker
 

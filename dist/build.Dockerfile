@@ -103,6 +103,12 @@ COPY . .
 # would let two cargo invocations interleave fingerprint writes. `--locked` is
 # likewise not decoration: a published image must resolve the versions
 # `Cargo.lock` records, not whatever is newest on the day it is built.
+#
+# Released `yesnod` allocates through mimalloc ( the `yesno-server/mimalloc`
+# feature ): measured 2026-12-02 at 6-8% less CPU per write request and about
+# 25% less per availability read, latency unchanged. Its C source compiles
+# through the `cc` crate with the `CC_<triple>` set below, so it adds no build
+# tool to this stage. The feature stays off by default for plain `cargo build`.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=yesno-cargo-registry,sharing=locked \
     --mount=type=cache,target=/src/target,id=yesno-target-${TARGETARCH},sharing=locked \
     set -eux; \
@@ -112,7 +118,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=yesno-cargo-registry,
     export "CC_$(echo "$TRIPLE" | tr '-' '_')=${PREFIX}-gcc"; \
     export "AR_$(echo "$TRIPLE" | tr '-' '_')=${PREFIX}-ar"; \
     cargo build --release --locked --target "$TRIPLE" \
-        -p yesno-server -p yesno-server-utils -p yesno-operator; \
+        -p yesno-server -p yesno-server-utils -p yesno-operator \
+        --features yesno-server/mimalloc; \
     mkdir -p /out; \
     for binary in yesnod yesno yesnoctl yesno-archive yesno-snapshot-stage yesno-snapshot-agent yesno-operator; do \
         cp "target/${TRIPLE}/release/${binary}" /out/; \

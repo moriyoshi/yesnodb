@@ -141,7 +141,8 @@ crc32c.workspace = true
 # `cc` (see `dist/Dockerfile`). mimalloc compiles through the `cc` crate alone,
 # so opting in does not change that; jemalloc, which saves slightly more, runs
 # `configure` and `make` and fixes the page size at build time, which breaks on
-# AArch64 kernels with 16K or 64K pages. Only the daemon binary uses it.
+# AArch64 kernels with 16K or 64K pages. Only the daemon binary uses it. The
+# release build ( `dist/build.Dockerfile` ) enables it.
 mimalloc = { version = "0.1", optional = true, default-features = false }
 
 [features]
