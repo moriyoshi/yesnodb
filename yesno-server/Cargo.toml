@@ -134,6 +134,19 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 ] }
 crc32c.workspace = true
 
+# Opt-in: `yesnod` allocates through mimalloc instead of glibc malloc. Measured
+# 2026-12-02 at 64 concurrent clients: 6-8% less CPU per write request and 25%
+# less per availability read, latency unchanged. Opt-in rather than default
+# because it compiles C, and a default build of this crate needs nothing beyond
+# `cc` (see `dist/Dockerfile`). mimalloc compiles through the `cc` crate alone,
+# so opting in does not change that; jemalloc, which saves slightly more, runs
+# `configure` and `make` and fixes the page size at build time, which breaks on
+# AArch64 kernels with 16K or 64K pages. Only the daemon binary uses it.
+mimalloc = { version = "0.1", optional = true, default-features = false }
+
+[features]
+mimalloc = ["dep:mimalloc"]
+
 [build-dependencies]
 prost-build = "0.14"
 tonic-prost-build = "0.14"

@@ -6,6 +6,12 @@ use clap::Parser;
 use yesno_server::config::{Cli, Config, Role};
 use yesno_server::control::{self, pb, Command, EventHub};
 
+/// The `mimalloc` feature; see its entry in this crate's manifest for the
+/// measurement and why it is not the default.
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> std::process::ExitCode {
     yesno_server::tls::install_crypto_provider();
     let cli = Cli::parse();

@@ -89,6 +89,23 @@ the host's own architecture, loaded into the local daemon. Publishing the
 two-architecture manifest list is a separate, explicit flag; the script prints
 the reference and revision it is about to publish before it does.
 
+### Optional: the mimalloc allocator
+
+`yesnod` uses the C library's allocator by default. Building it with the
+`mimalloc` feature replaces that with mimalloc:
+
+```console
+cargo build --release -p yesno-server --bin yesnod --features mimalloc
+```
+
+Measured at 64 concurrent clients, this reduces the daemon's CPU per write
+request by 6-8% and per availability read by about 25%, with latency unchanged.
+It matters where the daemon is CPU-bound, for example under a container CPU
+limit near saturation. It is opt-in because it compiles a C library into the
+binary. That needs only a C compiler, as the default build does, but it is a
+further dependency of the shipped binary. The images built by the script above
+use the default allocator.
+
 ## Local Docker
 
 The default command expects `/etc/yesno/yesnod.toml`; for a minimal evaluation,

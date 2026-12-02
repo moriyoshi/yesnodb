@@ -7347,3 +7347,67 @@ pending a decision. If it is adopted, it needs:
 - `//!` updates in `wal/group.rs` and at `wait_visible_blocking`;
 - the full gate, including the allocation tests, since the leader's drain
   allocates a `Vec` per sync.
+
+## 2026-12-02 -- A different allocator saves more server CPU than the engine change
+
+`perf` put glibc `malloc` and `free` at about 23% of yesnod's user-space
+samples, so I measured replacing the global allocator.
+
+**Construction.**
+- **The builds:** `.agents-workspace/tmp/ynalloc` builds yesnod unchanged: it
+  `include!`s `yesno-server/src/main.rs`, minus its inner doc line, and adds a
+  `#[global_allocator]` chosen by a feature. The three variants are glibc,
+  mimalloc 0.1.52 and tikv-jemallocator 0.6.1.
+- **The load:** the benchmark's `cmd/rtt` at c=64 with 20 000 ops per probe,
+  yesnod on four X925 cores, two interleaved runs per variant. The host was
+  at load 6 from another project; the interleaving gave every variant the same
+  conditions.
+
+**CPU per request**, in us, as glibc -> mimalloc -> jemalloc:
+
+| request | glibc | mimalloc | jemalloc |
+| --- | --- | --- | --- |
+| read | 36 | 34 | 34 |
+| one-row Apply | 64-66 | 60 | 58-59 |
+| four-row Apply | 77 | 71-75 | 70-71 |
+| holds | 164-184 | 160-171 | 152-164 |
+| confirm | 198-201 | 186-191 | 180 |
+| release | 217-220 | 201-202 | 196-197 |
+| availability | 101-107 | 79 | 77-78 |
+
+- **jemalloc:** about 8-10% less CPU on writes, 25% on availability, 6% on
+  reads.
+- **mimalloc:** about two thirds of jemalloc's saving on writes, and the same
+  on reads and availability.
+- **p99:** unchanged, except availability, which improved from about 3.9 to
+  3.1 ms.
+
+**Comparison:** the saving is two to three times that of the
+commit-handoff prototype, with no change to the engine.
+
+**What adopting one costs.**
+- **Scope:** a dependency of the shipped daemon. Bazel does not build
+  `yesno-server`; the Docker images and cargo do.
+- **Build policy:** `yesno-server/dist/Dockerfile` states that building the
+  server needs nothing beyond `cc`, which is why TLS uses `ring` and not
+  `aws-lc-rs`. mimalloc compiles through the `cc` crate alone. jemalloc runs an
+  autoconf `configure` and `make`.
+- **Page size:** jemalloc fixes the page size at build time, which breaks on
+  AArch64 kernels with 16K or 64K pages. mimalloc detects the page size at run
+  time.
+- **Recommendation:** mimalloc. Decision pending.
+
+**Decision, the same day: mimalloc, opt-in.** `yesno-server` has a
+`mimalloc` feature, off by default, that sets `#[global_allocator]` in
+`yesnod` only.
+- **Why opt-in:** the default build and the published images keep glibc, so
+  the Dockerfile's "only `cc`" policy holds whether or not it is enabled.
+- **`Cargo.lock`:** it gains `mimalloc` 0.1.52 and `libmimalloc-sys` 0.1.49
+  and nothing else. Adding the dependency had also moved `prost-build` and
+  `prost-derive` from `itertools` 0.13.0 to 0.14.0, which their requirements
+  allow but nothing asked for. Those two lines were reverted by hand, and
+  `cargo build --locked` accepted the result.
+- **Checks:** the Go integration suite passed against a `--features mimalloc`
+  release yesnod, and the deployment guide describes the feature.
+- **Not added:** jemalloc. It needs `configure` and `make`, and fixes the
+  page size at build time; add it the same way if someone asks.
