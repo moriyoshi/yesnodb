@@ -6987,3 +6987,234 @@ writer for a fixed 1.5 s and then asserted `c > 5` checkpoints.
 - **The same shape elsewhere:** a fixed-duration test with a non-vacuity floor
   measures the machine as much as the code. Prefer "until the work is done,
   with a deadline".
+
+## 2026-12-01 -- External measurement of d1cecdb (conditional batches, route mask)
+
+Reported by the ultrafastreservation agent; not reproduced here.
+- **How it was run:** every hold, best-available pick, confirm, release and
+  expiry is now one conditional Apply. The database was created with
+  `db.shard_key_mask = 0x00ffffff00000000`, so each operation commits on one
+  shard. Its conformance suite (`-race`) passes with and without the mask,
+  and the MANIFEST reads as v3.
+- **Per-operation p50, closed loop:** the host was at load ~23 from another
+  project, and the variants were interleaved so all saw the same load.
+
+  | variant | c=1 | c=16 | c=64 |
+  | --- | --- | --- | --- |
+  | conditional + mask | 2.1-2.2 ms | 2.5 ms | 3.5-4.1 ms ( p99 6-7 ms, 8.4k ops/s ) |
+  | PostgreSQL stored functions | 1.9-2.2 ms | 2.2-2.5 ms | 2.9-3.4 ms ( p99 20-55 ms ) |
+  | conditional, no mask | 4.0 ms | 3.0 ms | 5.0-5.5 ms |
+  | saga ( 3bd9cda ) | 5.7-7.6 ms | 5.2 ms | 7-10 ms |
+
+  **The mask is worth about 2x unloaded.** yesno's p99 is several times lower
+  than PostgreSQL's at c=64.
+- **Capacity:** onsale-spike, 5 events, 4 shards, every commit fsynced.
+  - **yesno keeps up at every peak tested,** 300-1500 sessions/s/event: hold
+    and confirm p99 stay under 100 ms with 0 errors. Hold p99 is 3.9-6.0 ms
+    and confirm p99 3.8-7.1 ms.
+  - **Before this change** (3bd9cda, saga), yesno kept up only to 300.
+  - **PostgreSQL** keeps up to 600 and reaches a 15 s p99 at 1500.
+- **Correctness:** every run was verified with 0 oversold, phantom, lost or
+  stuck seats.
+- **Open:** one c=64 `hold_pick1` run had a 33 ms p99 against 6-7 ms for the
+  other probes, and it has not reproduced. If it recurs, look at checkpoint
+  timing on that shard, since a take holds the shard lock while it scans for
+  free ordinals.
+
+## 2026-12-02 -- A fixed-size read stall at 64 clients, in every mode
+
+The ultrafastreservation agent's quiet-host runs (load 1-2) of d1cecdb give:
+- **Capacity:** yesno keeps up to 3000 sessions/s/event against PostgreSQL's
+  600, with hold p99 4.2-6.6 ms from 300 to 3000.
+- **At 4500:** yesnod is CPU-bound (p90 419% of a 4-CPU cap), and hold p99 is
+  237 ms.
+- **The latency tail:** they reported intermittent p99s of 13-31 ms at c=64
+  on `hold_pick1`, `yn_read` and `yn_insert_one`.
+
+**Their raw files show more than they reported** (`ultrafastreservation/
+results/rtt/ab/yesno-{cond-aff,cond,saga}-{1,2}.txt`). At c=64:
+- **`availability` (read-only):** p99 55-62 ms in **all six** runs,
+  including the old saga mode, while p90 is 4-5 ms and max is only 1-3 ms
+  above p99.
+- **`yn_read`, a plain `FetchTicket`:** p99 27-30 ms in four of the six, with
+  max within 1.5 ms of p99.
+- **At c=1 and c=16:** neither probe shows it.
+
+**Reading of it:**
+- **One stall per probe:** with 2000 ops and 64 in flight, a single stall
+  that every in-flight request waits out lands about 3% of ops at one
+  duration, which is exactly a p99 that sits next to the max.
+- **Fixed size:** about 30 ms for `yn_read`, and about twice that for
+  `availability`.
+- **Not new:** it predates d1cecdb, because the saga runs have it. It is not
+  the conditional path, because the stalled probes only read.
+- **Ruled out:** no timer of that size exists on yesnod's read path; the only
+  nearby constant is the 25 ms reader-drain poll at shutdown.
+- **Suspected:** a warm-up effect when concurrency first rises to 64.
+  `yn_read` is the first c=64 probe and `hold_pick1` the first hold probe at
+  that concurrency. Possible causes are HTTP/2 flow-control windows or BDP
+  probing on the 8 client connections, Go- or Tokio-side pool growth, or
+  delayed ACKs.
+
+**Next step:** reproduce with their `cmd/rtt` against a local yesnod.
+- **Client or server:** compare the server-side `DoGet` time with the
+  client-side time.
+- **Warm-up:** check whether it disappears if each c=64 probe is preceded by
+  a short c=64 warm-up.
+
+**Investigation, the same day.** I reproduced their probe sequence (their
+`cmd/rtt`, `-c 16,64 -n 2000`) against a local release yesnod with their
+config. yesnod ran in a user systemd scope, once with `CPUQuota=400%` (the
+same `cpu.max 400000 100000` their compose `cpus: 4` gives, with no cpuset)
+and once with a quota that never binds. A 10 ms sampler of the scope's
+`cpu.stat` gave throttling per probe window. That is three runs each, with
+their MySQL spike running on the host at the same time, so the absolute tails
+are noisy.
+
+**`hold_pick1` is the benchmark client, not yesno.** Its c=64 p99 was
+15-21 ms in all six runs, with and without the quota, and it was never
+throttled.
+- **Why:** it is the first store probe after `Reset`, which empties the
+  store's hold-id allocator. `nextSeq` then leases a block per event with
+  `InsertOne` while holding `allocMu`, a single mutex for the whole store.
+  The 5 events' leases therefore run as five sequential durable commits, and
+  every worker's first hold queues behind them.
+- **The arithmetic matches:** five commits of about 3 ms is about 15 ms with
+  the mask, against the observed 14-19 ms. Five of about 4.5 ms is 21-25 ms
+  without it, against the observed 24-31 ms. Later hold probes, with their
+  blocks already leased, never show it.
+
+**The fixed-size read stall did not reproduce here.**
+- **`yn_read` at c=64:** never above a 5.7 ms max in six runs.
+- **`availability` at c=64:** occasional 10-30 ms tails, but without the
+  quota as well as with it.
+- **The quota:** it did throttle, in small amounts (3-36 ms per run), during
+  the probes that need more than 4 CPUs. Once that coincided with
+  `availability`'s p99 rising from 6 to 15 ms.
+- **Verdict:** CFS quota throttling is plausible for their numbers but
+  unconfirmed. Their yesnod runs in docker at 31k reads/s against 46-50k
+  here, possibly through docker-proxy, so the two environments differ.
+- **Nothing in yesno:** no timer of that size exists on the read path.
+
+**The decisive test is theirs to run.** Read the yesno container's
+`cpu.stat` (`nr_throttled`, `throttled_usec`, under
+`/sys/fs/cgroup/system.slice/docker-<id>.scope/`) before and after the c=64
+probes. Alternatively, replace `cpus: 4` with a cpuset of four cores, for
+example `cpuset: "5-8"`, which on this host are fast X925 cores. A quota
+stall disappears under a cpuset. A note for that choice: CPUs 5-9 and 15-19
+are the X925 cores and 0-4 and 10-14 the slower A725, so a cpuset must name
+the same core type for every backend.
+
+## 2026-12-02 -- Against tuned SQL, yesno's limit is CPU per Apply
+
+The ultrafastreservation agent tuned PostgreSQL and MySQL to see how much of
+the gap a DBA could close. Durability was unchanged (fsync every commit), on
+the same 4 CPUs and 8 GiB on a quiet host. These are their figures, from a
+single run per peak; I have not reproduced them.
+
+**What the tuning was.**
+- **Where the CPU went:** both SQL databases were CPU-bound, mostly on the
+  per-section availability `COUNT` that 10% of sessions run. That was 74% of
+  PostgreSQL's statement time at 900 sessions/s/event (31 ms a call) and 57%
+  of MySQL's at 600 (306 ms a call). An index cannot fix it, because the cost
+  grows with the number of free seats; yesno answers it with a bitmap
+  cardinality.
+- **The change that mattered:** a schema change to per-section free-seat
+  counters, striped 16 ways and maintained in the same transaction.
+- **What helped a little or not at all:** aggressive autovacuum helps
+  PostgreSQL only without the counters, and MySQL stored procedures add a
+  little. Pool size, `commit_delay`, `jit`, `wal_buffers` and MySQL's
+  performance-schema, AHI and IO settings did nothing.
+
+**Keep-up rate**, meaning the highest rate at which hold and confirm p99 stay
+under 100 ms, in sessions/s/event:
+
+| backend | stock | tuned |
+| --- | --- | --- |
+| yesno ( d1cecdb ) | 4000 | - |
+| PostgreSQL | 600 | 3000 |
+| MySQL | about 300 | 1500 |
+
+**Hold p99, yesno against tuned PostgreSQL:**
+
+| sessions/s/event | yesno | tuned PostgreSQL |
+| --- | --- | --- |
+| 2000 | 6.6 ms | 3.6 ms |
+| 3000 | 6.7 ms | 52 ms |
+| 3500 | 20 ms | 887 ms |
+| 4000 | 60 ms | 2.1 s |
+| 4500 | 239 ms | 3.9 s |
+
+**Hot-seat at 1500:** tuned PostgreSQL sells as many seats as yesno (53.7k),
+with a hold p99 of 14 ms against yesno's 4.5 ms.
+
+**What it means for yesno.**
+- **What the lead is now:** below about 2000 sessions/s/event, tuned
+  PostgreSQL is as fast as yesno. What remains is availability without a
+  denormalized counter, about 1.3x the keep-up rate on the same CPUs, and a
+  much gentler tail when overloaded.
+- **The limit is CPU:** yesnod sits at its 4-CPU cap from about 3500 up, so
+  **CPU per Apply is the lever** for widening the gap. Durability is not,
+  since each shard's group commit already amortizes the fsync.
+- **Where their reports are:** `ultrafastreservation/results/sweep-tuned/`,
+  `results/scen-tuned/hot-seat/`, and their README's "Tuning PostgreSQL and
+  MySQL".
+
+## 2026-12-02 -- Letting single-shard commits skip the sync round: refuted
+
+The question was whether yesno could beat tuned PostgreSQL at 2000
+sessions/s/event, where the benchmark measured a hold p99 of 6.6 ms for yesno
+against 3.6 ms. Every hold is a single-shard commit under the route mask, so I
+prototyped letting a single-shard commit sync only its own shard through its
+group commit, as the one-shard path already does, instead of joining the
+`SyncRound`. It is worse.
+
+**Construction.**
+- **The harness:** `.agents-workspace/tmp/affsync`, a standalone crate with a
+  path dependency on `yesno-core`, timing `Db::insert` of one random key.
+  Latency is to the return, which includes the visibility wait.
+- **The loops:** a closed loop with N committers, and an open loop at a fixed
+  total rate over 256 threads, timed from each commit's scheduled start, so a
+  stall is not hidden by the commits queued behind it.
+- **The runs:** 4 shards against the prototype and against 1 shard, three
+  interleaved repetitions of 5 s each, on ext4 NVMe on a quiet host.
+- **The prototype:** `if shards.len() == 1` became `if true` in
+  `WriteBatch::commit`'s single-target branch. It was built into its own
+  binary, and the source was restored straight afterwards.
+
+**Results**, p50 / p99 in ms, as current rounds -> prototype -> 1 shard:
+
+| load | current | prototype | 1 shard |
+| --- | --- | --- | --- |
+| closed, 16 committers | 3.0 / 5.0 | 3.9 / 6.2 | 2.6 / 4.4 |
+| closed, 64 committers | 2.7 / 4.3 | 5.4 / 8.5 | 2.8 / 7-9.5 |
+| open, 5 000/s | 1.9 / 3.0 | 4.8 / 6.6 | 1.8 / 2.7 |
+| open, 10 000/s | 2.0 / 2.9 | 5.0 / 6.5 | 1.7 / 2.5 |
+| open, 20 000/s | 2.0 / 2.9 | 5.2 / 6.7 | 1.7 / 2.5 |
+
+The prototype also had one-off p99s of 49 and 87 ms.
+
+**Why it is worse.** An acknowledgement waits for the visible watermark,
+which passes a version only once every earlier version on every shard is
+durable.
+- **With rounds,** the shards' syncs are issued together, so those earlier
+  versions resolve at about the same moment.
+- **Without rounds,** each shard's syncs run on their own schedule, and a
+  commit waits out its own sync plus the unaligned syncs of the others.
+- **The rounds therefore make multiple shards cheap rather than costing
+  them.** `wal/group.rs`'s `SyncRound` comment now says so, so the variant is
+  not retried.
+
+**What it says about the 2000-sessions gap.**
+- **Not the commit path:** with rounds, 4 shards cost about 0.25 ms of p50 and
+  0.3 ms of p99 over 1 shard. Fewer shards, option 1, can win back only
+  that.
+- **Not Flight at moderate load:** at 16 clients, the engine's commit latency
+  (3.0 / 5.0 ms) roughly matches what the benchmark's `rtt` measured over
+  Flight for a single insert (2.6 / 4.3 ms).
+- **So the gap is above the engine:** about 3 ms of the 6.6 ms hold p99 lies
+  in yesnod's request handling under bursty load, or in how the benchmark's
+  API server and client drive it. The next step is a breakdown at that load
+  rather than another engine change. Those are the `cpu-per-apply`
+  measurements, plus a comparison of the benchmark's own server time for a
+  yesno hold against yesnod's time for the same request.

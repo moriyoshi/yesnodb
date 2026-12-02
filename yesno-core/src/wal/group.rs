@@ -349,6 +349,16 @@ pub struct GenerationRoll {
 /// committers synced only their own shards measured exactly like no rounds:
 /// the burst, not the bookkeeping, is what helps.
 ///
+/// **A single-shard commit must not skip the round either**, though it has
+/// nothing of its own to align. Measured 2026-12-02 on an all-single-shard
+/// workload, 4 shards, three interleaved runs: syncing only its own shard
+/// raised p50 from 2.0 to 5.0 ms at 5 000-20 000 commits a second, and p99 from
+/// 2.9 to 6.6 ms. The acknowledgement waits for the visible watermark, which
+/// passes a version only once every earlier version on *every* shard is
+/// durable, so a commit waits for the other shards' syncs whether or not it
+/// syncs them. The round keeps those syncs in step. With rounds, 4 shards cost
+/// only about 0.25 ms of p50 over 1 shard on that workload.
+///
 /// # Who syncs what
 ///
 /// Whoever is waiting, because this crate spawns no threads (see
