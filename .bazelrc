@@ -22,6 +22,19 @@ build --symlink_prefix=.agents-workspace/tmp/bazel-
 # default sandboxed stub.
 build --incompatible_enable_cc_toolchain_resolution
 
+# A stale `MODULE.bazel.lock` fails the build instead of being rewritten.
+# Without this, Bazel's default (`update`) re-evaluated every module extension
+# inside each container and threw the result away, so the committed lock went
+# months without four workspace crates and recorded nothing a reviewer could
+# rely on. Every extension in it is `general`, not keyed by OS or architecture,
+# so a lock generated on one host holds on the others. Re-pin inside the E2E
+# image, where the gates run:
+#
+#   docker run --rm yesno-e2e:local bash -c \
+#     'CARGO_BAZEL_REPIN=1 bazel mod deps --lockfile_mode=update >&2 && cat MODULE.bazel.lock' \
+#     > MODULE.bazel.lock
+common --lockfile_mode=error
+
 # A test that cannot say why it failed costs more than the time it saves.
 test --test_output=errors
 test --test_summary=terse

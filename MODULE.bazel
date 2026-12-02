@@ -18,7 +18,11 @@ list that drifts, and the `get-size2 = 0.10.1` pin in `Cargo.lock` exists
 precisely because a silent version move produced a trait error inside a
 dependency. Re-pin with:
 
-    CARGO_BAZEL_REPIN=1 bazel mod deps
+    CARGO_BAZEL_REPIN=1 bazel mod deps --lockfile_mode=update
+
+`--lockfile_mode=update` because `.bazelrc` sets `error`, so that a stale
+`MODULE.bazel.lock` fails the gates instead of being silently rewritten. Run it
+inside the E2E image; `.bazelrc` gives the full command.
 
 Repinning is opt-in on purpose: a stale lockfile must fail the build loudly
 rather than resolve to something nobody chose.
