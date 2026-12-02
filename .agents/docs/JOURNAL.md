@@ -7218,3 +7218,132 @@ durable.
   rather than another engine change. Those are the `cpu-per-apply`
   measurements, plus a comparison of the benchmark's own server time for a
   yesno hold against yesnod's time for the same request.
+
+## 2026-12-02 -- Where a write's CPU goes: thread sleeps, not bitmaps
+
+This entry is the first pass at the `cpu-per-apply` TODO. The constraint is
+that yesnod is at its 4-CPU cap from about 3500 sessions/s/event in the
+benchmark's sweep.
+
+**yesnod over Flight.**
+- **Construction:** a release yesnod with line tables, pinned to four X925
+  cores (5-8), driven by the benchmark's `cmd/rtt` at c=64 with 20 000 ops per
+  probe, on cores 15-19. CPU came from `/proc/<pid>/stat` sampled every 10 ms
+  and attributed per probe window. Context switches were summed from
+  `/proc/<pid>/task/*/status`.
+- **CPU per request:** 38-42 us for a read and 57-62 us for a single insert.
+  A one-row Apply is 75 us and a four-row Apply 79-85 us. A store operation is
+  190-250 us, which is two Applies, since the probe releases each hold
+  untimed.
+- **Kernel share:** about half of a write's CPU.
+- **Context switches:** 2.3 voluntary switches per read and 7.7-8.2 per
+  write.
+- **User space**, from `perf` at 499 Hz, user only (`perf_event_paranoid` is
+  2): about 23% glibc malloc/free, 10% memmove/memcpy, and 17% in out-of-line
+  atomic helpers, which are mostly contended lock words and reference counts.
+  No yesno symbol is above 1.1%.
+
+**The engine alone.**
+- **Construction:** `.agents-workspace/tmp/affsync`, one-key commits on 4
+  shards, with a closed loop of 64 committers. CPU and switches came from
+  `/usr/bin/time`.
+- **CPU per commit:** about 62-66 us, of which 46-48 us is system time.
+- **Sleeps:** 5.6 voluntary context switches per commit.
+- **Syscalls,** counted under `strace -c`, which inflates them: about 15
+  `futex` calls, 2 `pwrite64` (the batch's records and the commit marker are
+  separate writes) and 0.17 `fdatasync` per commit. Each sync is accompanied
+  by an `fcntl` and a `close` for its duplicated descriptor.
+- **Where the condvar waits are:** a temporary counting build found per
+  commit about 1.8 waits in the `SyncRound` (4 shards) or 1.9 in the
+  `GroupCommit` (1 shard), plus 1.0-1.6 in `wait_visible_blocking`. So the
+  visibility `notify_all` is not a herd; it wakes about once per commit.
+  The remaining sleeps are contended mutexes: the shard write lock, which 16
+  committers per shard queue on, the oracle's ring, and the round state.
+- **Conclusion:** the engine's commit path, not Flight, is most of a write's
+  CPU in yesnod. Most of that is the kernel putting committer threads to
+  sleep and waking them about five times per commit.
+
+**Refuted on the way.** Both measured by CPU per commit with three interleaved
+repetitions, and neither kept.
+- **Inline LSE atomics:** `-C target-cpu=native` made no difference, so the
+  out-of-line atomic helpers cost nothing themselves; their samples are the
+  contention.
+- **Lock-free `Db::dirty_bytes`:** reading each shard's size from an atomic
+  instead of under each memtable's read lock, on every commit, measured no
+  difference (61-66 against 61-65 us). Reverted.
+
+**What would actually cut CPU per write**, all structural:
+- **Fewer handoffs per commit:** for example, the thread that completes a
+  round finishes the commits it covers, instead of each waiting thread
+  waking to finish its own.
+- **Combining appends under the shard lock:** one thread applies and appends
+  the queued batches, so 16 committers per shard do not sleep on the mutex
+  in turn.
+- **Lesser items:** one `pwrite` per commit instead of one per record, and
+  fewer allocations and copies in Flight's decode and encode. These are
+  worth a few microseconds each.
+
+## 2026-12-02 -- Resolving durability in the sync leader: engine win, small server win
+
+This was option 1 from *Where a write's CPU goes*: fewer handoffs per commit.
+The prototype is saved as `.agents-workspace/tmp/affsync/handoff-resolution.patch`
+(302 lines against b6025cd; `git apply` it to resume). It is not in the tree.
+
+**What it changes.**
+- **Before:** after appending, a committer slept for its sync round to close,
+  woke, called `shard_durable` itself, and then often slept again in
+  `wait_visible_blocking`.
+- **Registration:** in the prototype, a committer registers
+  `(target LSN, version)` with each participant's `GroupCommit` under its
+  state lock.
+- **Draining:** the fsync leader removes every registration its sync covered,
+  in the critical section that publishes `synced`, and resolves them in one
+  batch (`VersionOracle::shard_durable_many`) **before** waking anyone. Woken
+  committers find their version already visible. `rotate_and_reclaim_if_quiet`
+  drains likewise.
+- **Exactly once:** whoever removes an entry resolves it. Registration
+  refuses an already-covered target, so the committer resolves that one
+  itself. A committer claims any registration still pending after its sync
+  returns, which covers truncated targets and discarded leader results.
+- **The error path:** it withdraws registrations first. If later syncs had
+  already resolved every share, the commit is durable and returns `Ok`
+  instead of writing an `Abort` under a version the oracle counts as durable.
+- **Tests:** the WAL unit tests, `concurrency`, `durability`,
+  `crash_acknowledged` and `conditional_writes` all passed on it. The full
+  gate was not run.
+
+**Engine** (`affsync`: one-key commits, interleaved, three repetitions;
+counts from a temporary counting build).
+- **Visibility waits per commit:** 1.64 -> 0.13 in a closed loop of 64, and
+  1.09 -> 0.07 open at 20 000/s.
+- **Voluntary context switches per commit:** about 5.3 -> 3.4.
+- **CPU per commit, by configuration:**
+  - 4 shards, open at 20 000/s: 44-46 -> 33-35 us.
+  - 4 shards, closed at 64: 61-66 -> 53-57 us.
+  - 4 shards, closed at 16: 104-121 -> 91-106 us, with throughput up about
+    10%.
+  - 1 shard, open at 20 000/s: 40-41 -> 27-28 us.
+- **Latency:** equal or slightly better, except that 4 shards closed at 64
+  were 0-6% slower in throughput and about 0.1 ms worse at p50, within noise
+  on a second set of runs.
+- **Mixed workload** (`shardsync`, half four-key batches, 32 committers):
+  6-9% less CPU and 4% more commits on 8 shards, with the same latencies.
+
+**yesnod** (the benchmark's `cmd/rtt` at c=64, four X925 cores, two
+interleaved runs each).
+- **CPU per request:** single insert unchanged at 50-52 us; one-row Apply
+  63 -> 59-61 us; holds -2%; confirm 194-199 -> 185-186 us; release
+  214-218 -> 206-207 us.
+- **So 2-5% of a write's server CPU.** A request through yesnod also pays for
+  Flight decode and encode, the tokio-to-blocking handoff, malloc and the
+  network stack, and the change touches none of them.
+
+**Verdict.** It is a real and clean engine improvement. At the server it is
+worth about 2-5% of capacity under the CPU cap, which is small for moving
+responsibility for durable resolution onto other threads. Not adopted
+pending a decision. If it is adopted, it needs:
+- unit tests for register, claim and drain, including the error path where
+  every share was already resolved;
+- `//!` updates in `wal/group.rs` and at `wait_visible_blocking`;
+- the full gate, including the allocation tests, since the leader's drain
+  allocates a `Vec` per sync.
