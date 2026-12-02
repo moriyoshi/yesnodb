@@ -267,7 +267,9 @@ fn lower_in(e: &SetExpr, snap: &Snapshot, hole: Hole<'_>) -> yesno_core::Result<
                 .view_expand(&core_view(*view)),
         ),
         SetExpr::Hole => {
-            let s = hole.ok_or(yesno_core::CodecError::Invariant("`_` outside a map body"))?;
+            let s = hole.ok_or(yesno_core::CodecError::BadExpression(
+                "`_` outside a map body",
+            ))?;
             Expr::Set(Arc::clone(s))
         }
         SetExpr::Select(a, n) => {
@@ -693,7 +695,7 @@ fn eval_i128(e: &BigExpr, snap: &Snapshot, hole: Hole<'_>) -> yesno_core::Result
         BigExpr::Fold(v, op) => {
             let arity = v.arity();
             if arity == 0 {
-                return Err(yesno_core::CodecError::Invariant(
+                return Err(yesno_core::CodecError::BadExpression(
                     "a fold over an empty vector has no value",
                 ));
             }
@@ -917,12 +919,12 @@ fn eval_big(e: &BigExpr, snap: &Snapshot, hole: Hole<'_>) -> yesno_core::Result<
             // an extended GCD needs signed intermediates the magnitude type
             // deliberately lacks. Named rather than answered wrongly.
             if exp.is_negative() {
-                return Err(yesno_core::CodecError::Invariant(
+                return Err(yesno_core::CodecError::BadExpression(
                     "a negative exponent needs a modular inverse, which this engine has not",
                 ));
             }
             let barrett = Barrett::new(modulus.magnitude())
-                .ok_or(yesno_core::CodecError::Invariant("modulus is zero"))?;
+                .ok_or(yesno_core::CodecError::BadExpression("modulus is zero"))?;
             let base = eval_big(base, snap, hole)?;
             // A negative base enters its residue class first, so the answer is
             // always in `[ 0, modulus )` rather than carrying a sign out.
@@ -972,7 +974,7 @@ fn eval_big(e: &BigExpr, snap: &Snapshot, hole: Hole<'_>) -> yesno_core::Result<
             // fold needs no identity, which is what admits `min` and `max` in
             // a domain that has no least or greatest element.
             if arity == 0 {
-                return Err(yesno_core::CodecError::Invariant(
+                return Err(yesno_core::CodecError::BadExpression(
                     "a fold over an empty vector has no value",
                 ));
             }
@@ -1004,7 +1006,7 @@ fn eval_big(e: &BigExpr, snap: &Snapshot, hole: Hole<'_>) -> yesno_core::Result<
 
 /// A zero divisor, named once so both arms report it identically.
 const DIVIDE_BY_ZERO: yesno_core::CodecError =
-    yesno_core::CodecError::Invariant("division by zero");
+    yesno_core::CodecError::BadExpression("division by zero");
 
 /// The stored bits of one integer, before any sign is read into them.
 ///
@@ -1031,7 +1033,7 @@ fn eval_bool(e: &BoolExpr, snap: &Snapshot, hole: Hole<'_>) -> yesno_core::Resul
     })
 }
 fn index_error() -> yesno_core::CodecError {
-    yesno_core::CodecError::Invariant("index is at or above the vector's arity")
+    yesno_core::CodecError::BadExpression("index is at or above the vector's arity")
 }
 
 /// Lower only one element, preserving map semantics without evaluating siblings.

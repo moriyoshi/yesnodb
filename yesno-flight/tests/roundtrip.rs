@@ -19,7 +19,7 @@ use arrow_flight::FlightDescriptor;
 use futures::StreamExt;
 use tonic::transport::{Channel, Server};
 use yesno_core::{Db, DbOptions};
-use yesno_flight::{Ticket, YesnoFlightService};
+use yesno_flight::{AnyExpr, BigExpr, BigLit, QueryRequest, Ticket, YesnoFlightService};
 
 /// Connect a client to `url`. The generated client takes a channel rather than
 /// a URL, so the connection is built explicitly.
@@ -263,6 +263,53 @@ async fn a_malformed_ticket_is_an_error_not_an_empty_answer() {
         .await
         .expect_err("a 3-byte ticket is not valid");
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
+}
+
+/// An expression with no value is the caller's error: a division by zero
+/// pushed down comes back as `InvalidArgument`, as PostgreSQL's
+/// `division_by_zero` is a user error, and not as `Internal`, which says the
+/// server is broken. It reached clients as `Internal` until 2026-12-02.
+/// Asserted on the code, not the message, at whichever stage evaluates it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expression_with_no_value_is_the_callers_invalid_argument() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let (url, _stop) = serve(db).await;
+    let mut client = client_for(url).await;
+
+    let one = || Box::new(BigExpr::Lit(BigLit::from_i64(1)));
+    let zero = || Box::new(BigExpr::Lit(BigLit::from_i64(0)));
+    for (what, e) in [
+        ("1 / 0", BigExpr::Div(one(), zero())),
+        ("1 % 0", BigExpr::Rem(one(), zero())),
+    ] {
+        let d = FlightDescriptor::new_cmd(QueryRequest::current(AnyExpr::Big(e)).encode());
+        let refused = match client.get_flight_info(d).await {
+            Err(status) => status,
+            Ok(info) => {
+                let ticket = info.into_inner().endpoint[0].ticket.clone().unwrap();
+                match client.do_get(ticket).await {
+                    Err(status) => status,
+                    Ok(stream) => {
+                        let mut stream = stream.into_inner();
+                        let mut first_error = None;
+                        while let Some(item) = stream.next().await {
+                            if let Err(status) = item {
+                                first_error = Some(status);
+                                break;
+                            }
+                        }
+                        first_error.unwrap_or_else(|| panic!("{what} was answered, not refused"))
+                    }
+                }
+            }
+        };
+        assert_eq!(
+            refused.code(),
+            tonic::Code::InvalidArgument,
+            "{what}: {refused}"
+        );
+    }
 }
 
 /// `do_exchange` and Flight SQL are cut; saying so beats a confusing failure.

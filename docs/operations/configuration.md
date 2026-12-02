@@ -151,9 +151,19 @@ preparation, streamed reads, bulk-ingest commits, and administrative actions.
 The daemon emits a record when each span closes; `time.busy` and `time.idle`
 therefore expose elapsed work around mmap faults, WAL synchronization,
 checkpoint serialization, and other blocking boundaries. Routine per-commit
-and per-WAL-batch details are at `debug`; lifecycle transitions, long-running
-operations, aggregate row or byte counts, and failures are visible at `info` or
-higher.
+and per-WAL-batch details are at `debug`; lifecycle transitions and
+long-running operations are visible at `info` or higher.
+
+Per-request Flight records are at `debug` too: the spans for queries, reads,
+ingest and actions, and the completion event each one ends with. At `info` they
+would be two lines per request, which at a few tens of thousands of requests a
+second is gigabytes an hour and a measurable share of the daemon's CPU. Set
+`yesno_flight=debug` to see them, for example while diagnosing one client.
+
+Failures are logged by whose fault they are. A server fault is logged at
+`error` and an overload refusal at `warn`. The caller's own errors, such as a
+conditional write that did not hold or an expression with no value, are logged
+at `debug`: they are expected outcomes, and the client receives them anyway.
 
 Trace fields intentionally exclude keys, ordinals, query expressions, and
 Flight payloads. They include operation type, shard, version or LSN, row or byte

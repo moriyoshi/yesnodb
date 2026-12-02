@@ -7503,3 +7503,88 @@ reader has completed one more query.
 2026-12-01.** A non-vacuity floor that depends on a race measures the machine.
 Construct the overlap instead, and test the fix under the fast case, here
 tmpfs, not only the slow one this host provides by default.
+
+## 2026-12-02 -- A TODO sweep: four items
+
+Of 55 open items, most were design or product decisions, needed hardware or
+AWS access, or were waiting on another party. The consolidated list is in
+`.agents-workspace/tmp/consolidated-todos.md`. The user chose four.
+
+**`commit-path-wakeups-are-broadcast`: closed by measurement.** Today's
+counting build found 1.0-1.6 visibility wake-ups and 1.8 round wake-ups per
+commit. `notify_all` wakes waiters that mostly proceed, so there is no herd;
+what costs CPU is the number of sleeps.
+
+**`a-peers-invalid-expression-is-reported-as-an-engine-fault`: done.**
+- **The variant:** `CodecError::BadExpression( &'static str )`, raised by
+  `yesno-eval` for the seven errors that are statements about the expression.
+  The two it keeps as `Invariant` are the engine's own.
+- **The mappings:** Flight sends it as `invalid_argument` and the channel as
+  `InvalidArgument`.
+- **Flight test:** `roundtrip.rs::an_expression_with_no_value_is_the_callers_invalid_argument`
+  pushes down `1 / 0` and `1 % 0`. It fails with `Internal` when the mapping
+  arm is removed.
+- **Channel test:** a unit test only, because the channel carries set
+  expressions and none reaches the variant yet.
+
+**`module-bazel-lock-is-stale-and-bazel-rewrites-it-silently`: done.**
+- **The lock:** regenerated in the E2E image with
+  `CARGO_BAZEL_REPIN=1 bazel mod deps --lockfile_mode=update`. The four
+  missing workspace crates are now in it, and the diff was 1 998 JSON lines.
+- **Error mode:** `.bazelrc` sets `common --lockfile_mode=error`. That is safe
+  across hosts because every extension entry is `general`, none keyed by OS or
+  architecture.
+- **The gates:** CI runs no Bazel. `gate-pg.sh` and `gate-mysql.sh` both
+  passed under `error` mode.
+- **The re-pin command:** in `MODULE.bazel`, `AGENTS.md` and `.bazelrc` it now
+  carries `--lockfile_mode=update`.
+
+**`cpu-per-apply`, third pass: per-request logging was the largest cost.**
+- **Construction:** a frame-pointer build (`RUSTFLAGS=-C force-frame-pointers=yes`,
+  line tables, `--features mimalloc`, as released). It ran on four X925 cores
+  under the benchmark's `cmd/rtt` at c=64 with 20 000 ops per probe, profiled
+  by `perf record --call-graph fp -F 499` and bucketed by
+  `.agents-workspace/tmp/prof/fpagg.py` and `drill.py`.
+- **Where the user samples went:**
+  - Flight service frames, 28%, mostly tracing;
+  - the engine's commit path, 27%, of which 39% was `memmove` and 26%
+    allocation;
+  - gRPC and HTTP/2, 19%;
+  - Flight decode, 10%;
+  - engine reads, 10%;
+  - the blocking pool, 5%.
+- **The tracing share was 16% of all user samples:**
+  - **Every request logged a line:** `yesno-server` formats with
+    `FmtSpan::CLOSE`, and every per-request Flight span (`get_flight_info`,
+    `do_get`, `do_get.read`, `do_put`, `do_action`) and six per-request
+    completion events were at `info`.
+  - **Routine failures logged at ERROR:** `#[instrument(err)]` logged every
+    `Err` that way, including each routine conditional-write
+    `FAILED_PRECONDITION`.
+  - **Volume:** one run wrote 170 MB, 594 054 lines, about 13 000 of them
+    ERROR.
+- **The fix:**
+  - **Levels:** those spans and events are `debug`, as the operator guide
+    already said routine per-request detail should be.
+  - **Failures, logged by fault:** `err(level = "debug")` on the four RPCs;
+    every `Status::internal` in `yesno-flight` goes through `fault()`, which
+    logs at ERROR; overload logs at WARN in `engine_status`.
+  - **Result:** the same run now logs 11 lines and 3 KB.
+- **CPU per request,** two interleaved runs each, before -> after: read 36 ->
+  26 us, insert 52 -> 47, one-row Apply 61 -> 54, holds 167 -> 152, confirm
+  178 -> 165, release 196 -> 183, availability 84 -> 64.
+- **The next lever is a design change:** about 10% of user samples are the
+  memtable copying a chunk's whole container into each commit's new version.
+
+**Addendum, the same day: the logging change first broke the Bazel build.**
+- **What happened:** `fault()` was inserted between `engine_status` and its
+  `#[cfg(feature = "server")]`. The attribute then gated `fault`, and
+  `engine_status` and its doc comment fell into the client-only build.
+- **Why only Bazel saw it:** `gate.sh` passed, because no cargo invocation
+  here builds `yesno-flight` without `server`. Bazel's
+  `//yesno-flight:yesno_flight_client_pg` does, for the PostgreSQL cdylib, and
+  `gate-pg.sh` and `gate-mysql.sh` both failed in the image's artifact build.
+- **The fix:** `fault()` now sits above `engine_status`'s doc block with its
+  own `cfg`. `cargo check -p yesno-flight --no-default-features` reproduces
+  the Bazel configuration locally; run it after touching `cfg`-gated items in
+  that crate.

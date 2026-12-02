@@ -116,6 +116,22 @@ fn windowed_source(
     }
 }
 
+#[cfg(feature = "server")]
+/// `Status::internal`, logged at ERROR: the server's own fault.
+///
+/// The RPC spans no longer log every failure at ERROR ( `err(level = "debug")`
+/// on each ). They did, so a conditional write's routine "seat taken" -- an
+/// expected `FAILED_PRECONDITION` under contention -- printed an ERROR line
+/// each time: 12 912 in a one-minute load test on 2026-12-02. An operator
+/// alerting on ERROR was paged for business as usual. Faults are therefore
+/// logged where they are classified as faults, here and for overload in
+/// [`engine_status`], and the caller's own errors stay at debug.
+fn fault(message: impl Into<String>) -> Status {
+    let status = Status::internal(message);
+    tracing::error!(error = %status.message(), "request failed with a server fault");
+    status
+}
+
 /// Map an engine error to a status a client can act on.
 ///
 /// **`internal` is the wrong answer for a refusal.** A client that writes to a
@@ -162,8 +178,15 @@ fn engine_status(e: CodecError) -> Status {
         // until 2026-11-30, so a client could only back off by matching the
         // message text.
         e @ (CodecError::ReaderRegistryFull { .. } | CodecError::CommitRingFull) => {
+            tracing::warn!(error = %e, "request refused: the server is overloaded");
             Status::resource_exhausted(format!("{e}"))
         }
+        // The peer's expression, not the engine: a division by zero pushed down
+        // is the caller's error, as PostgreSQL's `division_by_zero` is. It was
+        // an `Invariant` and so `internal` until 2026-12-02, which a
+        // coordinator switching on the code could not tell from a corrupted
+        // extent. Not retryable as sent.
+        e @ CodecError::BadExpression(_) => Status::invalid_argument(format!("{e}")),
         // Every failed row, in the message and as a binary trailer a client
         // can read without parsing text. Nothing was applied, so the caller
         // can change the rows that failed and send the batch again.
@@ -186,7 +209,7 @@ fn engine_status(e: CodecError) -> Status {
         // Not retryable against this process: it refuses writes until an
         // operator restarts it, and `failed_precondition` says exactly that.
         e @ CodecError::WritesFenced { .. } => Status::failed_precondition(format!("{e}")),
-        other => Status::internal(format!("{other:?}")),
+        other => fault(format!("{other:?}")),
     }
 }
 
@@ -1468,7 +1491,7 @@ impl YesnoFlightService {
         let mut w = self
             .writes
             .lock()
-            .map_err(|_| Status::internal("write transaction table poisoned"))?;
+            .map_err(|_| fault("write transaction table poisoned"))?;
         let tx = w
             .open
             .get_mut(&id)
@@ -1674,7 +1697,7 @@ impl FlightService for YesnoFlightService {
             })
         })
         .await
-        .map_err(|e| Status::internal(e.to_string()))??;
+        .map_err(|e| fault(e.to_string()))??;
 
         let schema = ordinals_schema();
         let infos: Vec<Result<FlightInfo, Status>> = keys
@@ -1683,7 +1706,7 @@ impl FlightService for YesnoFlightService {
                 let t = Ticket::whole_key(version, key);
                 FlightInfo::new()
                     .try_with_schema(&schema)
-                    .map_err(|e| Status::internal(e.to_string()))
+                    .map_err(|e| fault(e.to_string()))
                     .map(|i| {
                         i.with_descriptor(FlightDescriptor::new_cmd(key.to_le_bytes().to_vec()))
                             .with_endpoint(
@@ -1697,11 +1720,21 @@ impl FlightService for YesnoFlightService {
         Ok(Response::new(futures::stream::iter(infos).boxed()))
     }
 
+    // **Per-request spans are `debug`**: this one, `do_get` and its
+    // `do_get.read` worker span, `do_put` and `do_action`. The daemon prints a
+    // record when each span closes (`FmtSpan::CLOSE`), so at the default `info`
+    // filter they wrote two lines per request: 170 MB in a one-minute load
+    // test, and 16% of yesnod's user CPU in formatting and the span registry
+    // (measured 2026-12-02). The operator guide already puts routine
+    // per-request detail at `debug`. Failures are logged by whose fault they
+    // are: `err(level = "debug")` here, server faults at ERROR in `fault`, and
+    // overload at WARN in `engine_status`.
     #[tracing::instrument(
+        level = "debug",
         name = "yesno.flight.get_flight_info",
         skip_all,
         fields(query.kind = tracing::field::Empty, query.version = tracing::field::Empty, result.records = tracing::field::Empty),
-        err
+        err(level = "debug")
     )]
     async fn get_flight_info(
         &self,
@@ -1745,7 +1778,7 @@ impl FlightService for YesnoFlightService {
                     open_with_room(&leases, || db.snapshot_at(version))
                 })
                 .await
-                .map_err(|e| Status::internal(e.to_string()))?
+                .map_err(|e| fault(e.to_string()))?
             }
             None => open_with_room(&self.leases, || self.db.snapshot()),
         }
@@ -1796,7 +1829,7 @@ impl FlightService for YesnoFlightService {
 
         let info = FlightInfo::new()
             .try_with_schema(&schema_for(&t))
-            .map_err(|e| Status::internal(e.to_string()))?
+            .map_err(|e| fault(e.to_string()))?
             .with_descriptor(d)
             .with_endpoint(FlightEndpoint::new().with_ticket(FlightTicket::new(t.encode())))
             .with_total_records(total as i64)
@@ -1821,15 +1854,16 @@ impl FlightService for YesnoFlightService {
             &ordinals_schema(),
             &arrow_ipc::writer::IpcWriteOptions::default(),
         ))
-        .map_err(|e| Status::internal(e.to_string()))?;
+        .map_err(|e| fault(e.to_string()))?;
         Ok(Response::new(SchemaResult { schema: opts.0 }))
     }
 
     #[tracing::instrument(
+        level = "debug",
         name = "yesno.flight.do_get",
         skip_all,
         fields(query.version = tracing::field::Empty, query.expression = tracing::field::Empty),
-        err
+        err(level = "debug")
     )]
     async fn do_get(
         &self,
@@ -1870,7 +1904,7 @@ impl FlightService for YesnoFlightService {
         let stream_schema = schema_for(&t);
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<RecordBatch, Status>>(4);
-        let worker_span = tracing::info_span!(
+        let worker_span = tracing::debug_span!(
             "yesno.flight.do_get.read",
             query.version = t.version,
             query.expression = t.expr.is_some(),
@@ -2048,7 +2082,7 @@ impl FlightService for YesnoFlightService {
                         lent = covered;
                     }
                     if lent >= t.prefix_hi {
-                        tracing::info!(
+                        tracing::debug!(
                             chunks = t.prefix_hi - t.prefix_lo,
                             "Flight read lent a bitvector without copying"
                         );
@@ -2134,7 +2168,7 @@ impl FlightService for YesnoFlightService {
                         tracing::debug!(emitted, "Flight bitvector receiver closed early");
                         return;
                     }
-                    tracing::info!(chunks = emitted, "Flight read produced a bitvector");
+                    tracing::debug!(chunks = emitted, "Flight read produced a bitvector");
                     return;
                 }
                 // **One windowed chunk source for the two remaining arms.** A bare key reads
@@ -2228,7 +2262,7 @@ impl FlightService for YesnoFlightService {
                             return;
                         }
                     }
-                    tracing::info!(chunks, batches, "Flight read produced containers");
+                    tracing::debug!(chunks, batches, "Flight read produced containers");
                     return;
                 }
                 let schema = ordinals_schema();
@@ -2266,7 +2300,7 @@ impl FlightService for YesnoFlightService {
                     }
                     batches += 1;
                 }
-                tracing::info!(rows, batches, "Flight read produced");
+                tracing::debug!(rows, batches, "Flight read produced");
             })
         });
 
@@ -2290,16 +2324,17 @@ impl FlightService for YesnoFlightService {
             .map_err(|e| match e {
                 arrow_flight::error::FlightError::Tonic(s) => *s,
                 // Encoding failed rather than reading — that really is ours.
-                other => Status::internal(other.to_string()),
+                other => fault(other.to_string()),
             });
         Ok(Response::new(stream.boxed()))
     }
 
     #[tracing::instrument(
+        level = "debug",
         name = "yesno.flight.do_put",
         skip_all,
         fields(operation = tracing::field::Empty, batches = tracing::field::Empty, rows = tracing::field::Empty),
-        err
+        err(level = "debug")
     )]
     async fn do_put(
         &self,
@@ -2398,7 +2433,7 @@ impl FlightService for YesnoFlightService {
                         })
                     })
                     .await
-                    .map_err(|e| Status::internal(e.to_string()))??;
+                    .map_err(|e| fault(e.to_string()))??;
                     rows += n.0;
                     // The **last** batch's version, which is the highest.
                     version = version.max(n.1);
@@ -2437,7 +2472,7 @@ impl FlightService for YesnoFlightService {
                     let mut open = self
                         .writes
                         .lock()
-                        .map_err(|_| Status::internal("write transaction table poisoned"))?;
+                        .map_err(|_| fault("write transaction table poisoned"))?;
                     let tx = open.open.get_mut(&id).ok_or_else(|| {
                         Status::not_found(format!("write transaction {id} is not open"))
                     })?;
@@ -2511,14 +2546,17 @@ impl FlightService for YesnoFlightService {
                 commit_span.in_scope(move || wb.commit_outcome().map_err(engine_status))
             })
             .await
-            .map_err(|e| Status::internal(e.to_string()))??;
+            .map_err(|e| fault(e.to_string()))??;
             version = outcome.committed.version;
             taken = outcome.taken;
         }
 
         tracing::Span::current().record("batches", batch_count);
         tracing::Span::current().record("rows", rows);
-        tracing::info!(
+        // `debug`, like the five other per-request completion events in this
+        // file: at `info` they were one line per request, see the note on
+        // `get_flight_info`'s span.
+        tracing::debug!(
             operation,
             batches = batch_count,
             rows,
@@ -2566,10 +2604,11 @@ impl FlightService for YesnoFlightService {
     }
 
     #[tracing::instrument(
+        level = "debug",
         name = "yesno.flight.do_action",
         skip_all,
         fields(action = tracing::field::Empty),
-        err
+        err(level = "debug")
     )]
     async fn do_action(
         &self,
@@ -2593,7 +2632,7 @@ impl FlightService for YesnoFlightService {
                 let mut w = self
                     .writes
                     .lock()
-                    .map_err(|_| Status::internal("write transaction table poisoned"))?;
+                    .map_err(|_| fault("write transaction table poisoned"))?;
                 // Swept here rather than on a timer: this crate spawns no
                 // tasks of its own, and `begin` is the moment the answer to
                 // "is there room" is about to be needed.
@@ -2629,7 +2668,7 @@ impl FlightService for YesnoFlightService {
                     let mut w = self
                         .writes
                         .lock()
-                        .map_err(|_| Status::internal("write transaction table poisoned"))?;
+                        .map_err(|_| fault("write transaction table poisoned"))?;
                     // **Idempotent by identity.** A retry after a lost response
                     // finds its own outcome and returns the original version
                     // rather than committing a second time. This is the
@@ -2689,20 +2728,20 @@ impl FlightService for YesnoFlightService {
                     span.in_scope(move || batch.commit().map(|r| r.version))
                 })
                 .await
-                .map_err(|e| Status::internal(e.to_string()))?
+                .map_err(|e| fault(e.to_string()))?
                 .map_err(engine_status)?;
 
                 {
                     let mut w = self
                         .writes
                         .lock()
-                        .map_err(|_| Status::internal("write transaction table poisoned"))?;
+                        .map_err(|_| fault("write transaction table poisoned"))?;
                     w.committed.push_back((id, version, taken_owner));
                     while w.committed.len() > COMMIT_MEMORY {
                         w.committed.pop_front();
                     }
                 }
-                tracing::info!(
+                tracing::debug!(
                     transaction = id,
                     version,
                     rows,
@@ -2717,7 +2756,7 @@ impl FlightService for YesnoFlightService {
                 let mut w = self
                     .writes
                     .lock()
-                    .map_err(|_| Status::internal("write transaction table poisoned"))?;
+                    .map_err(|_| fault("write transaction table poisoned"))?;
                 // Aborting something already committed is an error, not a
                 // no-op: the caller believes nothing was applied, and a
                 // version exists that says otherwise.
@@ -2753,7 +2792,7 @@ impl FlightService for YesnoFlightService {
                     })
                 })
                 .await
-                .map_err(|e| Status::internal(e.to_string()))?
+                .map_err(|e| fault(e.to_string()))?
                 .map_err(engine_status)?
                 .to_le_bytes()
                 .to_vec()
@@ -2775,7 +2814,7 @@ impl FlightService for YesnoFlightService {
                     })
                 })
                 .await
-                .map_err(|e| Status::internal(e.to_string()))?
+                .map_err(|e| fault(e.to_string()))?
                 .map_err(engine_status)?;
                 u64::from(present).to_le_bytes().to_vec()
             }
@@ -2800,7 +2839,7 @@ impl FlightService for YesnoFlightService {
                     })
                 })
                 .await
-                .map_err(|e| Status::internal(e.to_string()))?
+                .map_err(|e| fault(e.to_string()))?
                 .map_err(engine_status)?;
                 u64::from(changed).to_le_bytes().to_vec()
             }

@@ -1347,6 +1347,10 @@ fn status_from_core(e: &yesno_core::CodecError) -> Status {
         // retryable status, as for an empty slot; `Internal` until 2026-11-30.
         yesno_core::CodecError::ReaderRegistryFull { .. }
         | yesno_core::CodecError::CommitRingFull => Status::Unavailable,
+        // The peer's expression has no value; see `CodecError::BadExpression`.
+        // The channel carries set expressions only, and none of them can reach
+        // this today, so it is pinned by a unit test until arithmetic does.
+        yesno_core::CodecError::BadExpression(_) => Status::InvalidArgument,
         _ => Status::Internal,
     }
 }
@@ -2025,6 +2029,17 @@ mod tests {
         assert_eq!(
             super::status_from_core(&CodecError::Invariant("anything else")),
             Status::Internal
+        );
+    }
+
+    /// An expression with no value is the peer's error, not the engine's.
+    #[test]
+    fn a_bad_expression_is_the_peers_invalid_argument() {
+        use crate::abi::Status;
+        use yesno_core::CodecError;
+        assert_eq!(
+            super::status_from_core(&CodecError::BadExpression("division by zero")),
+            Status::InvalidArgument
         );
     }
 }

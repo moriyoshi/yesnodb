@@ -220,6 +220,20 @@ pub enum CodecError {
 
     #[error("structural invariant violated: {0}")]
     Invariant(&'static str),
+
+    /// The **caller's expression** has no value: a division or remainder by
+    /// zero, a zero modulus, a negative exponent (a modular inverse this
+    /// engine does not compute), a fold over an empty vector, an index at or
+    /// above a vector's arity, or a `_` outside a map body.
+    ///
+    /// Not [`Self::Invariant`], which says the *engine* is wrong. These were
+    /// `Invariant`s until 2026-12-02 and so reached gRPC as `internal`: a
+    /// client that pushed down `x / 0` was told the server was broken, and a
+    /// coordinator switching on the code could not tell it from a corrupted
+    /// extent. Transports map this to their invalid-argument status. Raised by
+    /// `yesno-eval`; the payload names the rule the expression broke.
+    #[error("the expression has no value: {0}")]
+    BadExpression(&'static str),
     /// A shard file belongs to a different database.
     ///
     /// The `db_uuid` has been written into every superblock since M3 and was
