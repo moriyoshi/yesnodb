@@ -7471,3 +7471,35 @@ failed 1 run in 30 with `reader insert code = Unknown, EOF`.
   `FAILED_PRECONDITION` still becomes `*PreconditionError`.
 - **Tests:** `dput_failure_test.go` covers the helper deterministically, and
   the integration test passed 90 runs in 90 with the fix.
+
+## 2026-12-02 -- A Flight atomicity test made non-vacuous by construction
+
+**The failure.** CI's `tests (workspace)` job failed on 3e47e6e (release run
+46829524531), in
+`yesno-flight/tests/client.rs::a_flight_query_never_observes_half_a_multi_shard_commit`.
+- **Which check:** not the property. The non-vacuity check failed: the reader
+  took 1 sample, after the last write, so nothing was observed during the 400
+  two-shard commits.
+- **Not the push:** nothing in that push touched it.
+
+**My first fix was wrong.** It added a warm-up query before the writer
+started, on the theory that connection setup delayed the first sample.
+- **How it was disproved:** with the test database on tmpfs (`TMPDIR` under
+  `/dev/shm`), standing in for CI's fast fsync, 10 interleaved runs each gave
+  the original 10/10 passes and the warm-up version 6/10. The failing runs had
+  1 sample at count 0.
+- **What it showed:** 400 commits can finish inside a single Flight round
+  trip, and the original passed on tmpfs only by where its first query fell.
+
+**The fix.** Every 50 rounds the writer waits, with a 30 s deadline, until the
+reader has completed one more query.
+- **Why it works:** at least 8 samples then land strictly between commits by
+  construction.
+- **What it does not change:** the odd-count check on every sample. The writer
+  pauses only between whole commits.
+- **Measured:** 10/10 on tmpfs and 10/10 on disk.
+
+**The same lesson as `readers_are_correct_while_a_checkpoint_syncs` on
+2026-12-01.** A non-vacuity floor that depends on a race measures the machine.
+Construct the overlap instead, and test the fix under the fast case, here
+tmpfs, not only the slow one this host provides by default.

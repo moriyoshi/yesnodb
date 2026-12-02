@@ -174,15 +174,32 @@ async fn a_flight_query_never_observes_half_a_multi_shard_commit() {
     let mut client = YesnoClient::connect(url).await.unwrap();
 
     const ROUNDS: u64 = 400;
+    // Every `HANDSHAKE` rounds the writer waits for the reader to finish one
+    // more query, so samples land between commits by construction. Left to
+    // timing, all 400 commits could finish inside one Flight round trip on a
+    // fast disk: CI on 2026-12-02 got a single sample, after the last write,
+    // and failed the non-vacuity check below with nothing wrong. The reader
+    // still checks every sample; only the writer's pace changes.
+    const HANDSHAKE: u64 = 50;
     let done = Arc::new(AtomicBool::new(false));
     let multi_shard = Arc::new(AtomicU64::new(0));
+    let reads = Arc::new(AtomicU64::new(0));
 
     let writer = {
         let db = db.clone();
         let done = done.clone();
         let multi_shard = multi_shard.clone();
+        let reads = reads.clone();
         std::thread::spawn(move || {
             for r in 0..ROUNDS {
+                if r > 0 && r % HANDSHAKE == 0 {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    while reads.load(Ordering::Acquire) < r / HANDSHAKE
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(std::time::Duration::from_micros(200));
+                    }
+                }
                 // One batch, two keys. `Committed::shards` is what proves this
                 // test is exercising the multi-shard path at all rather than
                 // quietly degenerating to one shard.
@@ -211,6 +228,7 @@ async fn a_flight_query_never_observes_half_a_multi_shard_commit() {
              two-shard commit"
         );
         samples += 1;
+        reads.fetch_add(1, Ordering::Release);
         highest = highest.max(n);
         if n > 0 && n < 2 * ROUNDS {
             mid_flight += 1;
