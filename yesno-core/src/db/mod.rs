@@ -659,6 +659,103 @@ const LOCK_ATTEMPTS: u32 = 10;
 /// Paired with [`LOCK_ATTEMPTS`]; read its rationale before changing either.
 const LOCK_RETRY_GAP: std::time::Duration = std::time::Duration::from_millis(5);
 
+/// The database lock: `File::try_lock`, except on Windows.
+///
+/// **On Windows a lock is mandatory**, and `std`'s `try_lock` locks the whole
+/// file, so while a database is open no other process could even *read* `LOCK`.
+/// That broke every plain copy of an open data directory, which is what a crash
+/// image or a cold backup tool takes. So on Windows the lock covers **one byte
+/// at offset 2^63 - 1**, far past the 8-byte epoch, which stays readable and
+/// copyable. Measured on Windows 11 before the switch: a second handle in the same
+/// process is refused, another process's lock is seen, and the lock is free the
+/// moment its holder unlocks, drops the handle, or is killed. Those are the
+/// properties `flock` gives on Unix, where nothing changes.
+///
+/// A whole-file lock overlaps that byte, so `std`'s `try_lock` on `LOCK` still
+/// sees an open database as held. The tests that probe the lock that way are
+/// unchanged.
+fn try_lock_database(file: &std::fs::File) -> std::result::Result<(), std::fs::TryLockError> {
+    #[cfg(windows)]
+    {
+        lock_past_end::try_lock(file)
+    }
+    #[cfg(not(windows))]
+    {
+        file.try_lock()
+    }
+}
+
+#[cfg(windows)]
+mod lock_past_end {
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        event: *mut core::ffi::c_void,
+    }
+
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x1;
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x2;
+    /// What `LockFileEx` reports for a range someone else holds. `std` maps it
+    /// to `WouldBlock` for its own `try_lock`, and so must this, or a held
+    /// database is reported as `LockUnavailable` instead of `AlreadyOpen`.
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+
+    pub(super) fn try_lock(file: &std::fs::File) -> Result<(), std::fs::TryLockError> {
+        // Offset 2^63 - 1, length 1.
+        let mut overlapped = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: u32::MAX,
+            offset_high: 0x7fff_ffff,
+            event: std::ptr::null_mut(),
+        };
+        // SAFETY: the handle is `file`'s, which outlives the call; the
+        // `OVERLAPPED` is a local that outlives it too, and the call is
+        // synchronous, because the file was not opened for overlapped I/O and
+        // `LOCKFILE_FAIL_IMMEDIATELY` never waits.
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle(),
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut overlapped,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        Err(if error.raw_os_error() == Some(ERROR_LOCK_VIOLATION) {
+            std::fs::TryLockError::WouldBlock
+        } else {
+            std::fs::TryLockError::Error(error)
+        })
+    }
+
+    // Declared here rather than taking a `windows-sys` dependency: `yesno-core`
+    // promises five direct dependencies (`db/readers.rs` gives the history).
+    // Released by closing the handle, which is how `acquire_lock`'s caller
+    // releases it, so `UnlockFileEx` is not needed.
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LockFileEx(
+            file: *mut core::ffi::c_void,
+            flags: u32,
+            reserved: u32,
+            len_low: u32,
+            len_high: u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+}
+
 /// Take the database's exclusive lock and return it with this open's epoch.
 ///
 /// The epoch lives in the lock file itself: read, incremented, written back
@@ -687,7 +784,7 @@ pub(crate) fn acquire_lock(dir: &std::path::Path) -> Result<(std::fs::File, u64)
     // `EINTR` or `ENOLCK` as "already open by another process".
     let mut attempt = 1u32;
     loop {
-        match file.try_lock() {
+        match try_lock_database(&file) {
             Ok(()) => break,
             Err(e) if attempt >= LOCK_ATTEMPTS => {
                 return Err(match e {
@@ -7400,6 +7497,36 @@ mod tests {
             "reported after {waited:?}, which is less than the retry budget"
         );
         drop(holder);
+    }
+
+    /// On Windows, where locks are mandatory, an open database's `LOCK` can
+    /// still be read and copied by another handle, and still refuses a second
+    /// open. The second half is the lock's job; the first is why it covers one
+    /// byte far past the epoch rather than the whole file. With `std`'s
+    /// whole-file `try_lock` the read fails with `ERROR_LOCK_VIOLATION`, which is
+    /// how `crash_acknowledged.rs` failed on Windows.
+    #[cfg(windows)]
+    #[test]
+    fn windows_an_open_databases_lock_file_stays_readable() {
+        let dir = tmpdir("lock-readable");
+        let db = Db::open_with(&dir, DbOptions::default()).unwrap();
+        let lock_path = dir.0.join("LOCK");
+
+        let bytes = std::fs::read(&lock_path).expect("LOCK must be readable while held");
+        assert_eq!(bytes.len(), 8, "the epoch, and nothing else");
+        assert!(u64::from_le_bytes(bytes[..8].try_into().unwrap()) >= 1);
+        let copy = dir.0.join("LOCK.copy");
+        std::fs::copy(&lock_path, &copy).expect("LOCK must be copyable while held");
+        let _ = std::fs::remove_file(copy);
+
+        let refused = match Db::open_with(&dir, DbOptions::default()) {
+            Ok(_) => "opened".to_string(),
+            Err(CodecError::AlreadyOpen(_)) => "already-open".to_string(),
+            Err(e) => format!("{e:?}"),
+        };
+        assert_eq!(refused, "already-open");
+        drop(db);
+        drop(Db::open_with(&dir, DbOptions::default()).expect("free once closed"));
     }
 
     /// A staggered checkpoint persists exactly what an unstaggered one does.

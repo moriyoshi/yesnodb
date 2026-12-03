@@ -186,7 +186,7 @@ On that basis the two candidates are:
 ## What a port would still have to do
 
 - **In `yesno-core`.** Since 2026-12-03 these are real code: `try_lock`, the Windows `pid_is_live`, the positional writes, `sync_parent`, and the durability path. Still open:
-  - the `LOCK` lock shape;
+  - ~~the `LOCK` lock shape~~: **DONE 2026-12-04**, the byte-range lock measured above. `acquire_lock` takes it on Windows only, and `yesno-core` passes 1 333 of 1 333 there;
   - whether `pid_is_live` on Windows keeps the pid half of the liveness disjunction at all. No old Windows build without lock files exists, so the lock alone could be authoritative there;
   - `punch` returns no space on Windows, by design: the durability path needs a file that is not sparse, and `FSCTL_SET_ZERO_DATA` deallocates only on a sparse one;
   - a power-loss test of the durability path, and a look at ReFS and Dev Drive;

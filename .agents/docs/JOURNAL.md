@@ -7973,3 +7973,45 @@ property test that fails if the invariant breaks.
 **Not verified: durability under power loss.** Every primitive is a
 documented flush, but nothing here cut power. Also untested: ReFS and Dev
 Drive, where valid data length behaviour may differ.
+
+## 2026-12-04 -- On Windows, lock one byte past the end of LOCK
+
+The Windows `yesno-core` suite had one failure left. `crash_acknowledged`
+copies the data directory while the database is open, and the copy failed
+on `LOCK` with `ERROR_LOCK_VIOLATION`. Windows locks are mandatory, and
+`std`'s `File::try_lock` locks the whole file, so no other process could even
+read the 8-byte epoch. Any plain copy of an open data directory, such as a
+cold backup tool, would fail the same way.
+
+**The change.** `acquire_lock` now goes through `try_lock_database`, which is
+`File::try_lock` on Unix and unchanged there. On Windows it is `LockFileEx` on
+one byte at offset 2^63 - 1. The properties were measured on vienne before
+choosing it (see the second Windows addendum of 2026-12-03):
+
+- per-handle exclusion within one process;
+- another process's lock is seen;
+- the lock is released on unlock, on handle drop, and when the holder is
+  killed;
+- the file stays readable and copyable while it is held.
+
+A refusal is `Err` 33, which the code maps to `WouldBlock`, as `std` does for
+its own `try_lock`. Without that, a held database would report
+`LockUnavailable` instead of `AlreadyOpen`. A whole-file lock overlaps the
+byte, so the existing tests that probe `LOCK` with `std`'s `try_lock` keep
+working.
+
+**Tests.** The new `cfg(windows)` test,
+`windows_an_open_databases_lock_file_stays_readable`, checks four things:
+`LOCK` reads as 8 bytes with an epoch of at least 1 while the database is
+open, it copies, a second open is refused as `AlreadyOpen`, and the database
+reopens once closed. **Calibrated by sabotage** on vienne: with the Windows
+arm put back to `file.try_lock()`, it fails with "LOCK must be readable while
+held: `Err` 33"; restored, it passes.
+
+**Results.**
+
+- On Windows, `cargo test -p yesno-core --all-features` passes **1 333 of
+  1 333**, `crash_acknowledged` included.
+- `unsafe`: one new block, `db/mod.rs`'s first, so 95 blocks across ten
+  files. Its SAFETY comment covers the handle, the `OVERLAPPED` local, and why
+  the call is synchronous.
