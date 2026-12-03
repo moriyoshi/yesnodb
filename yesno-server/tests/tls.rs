@@ -89,15 +89,32 @@ fn base_config(data: &Path, pki: &Pki) -> Config {
     c
 }
 
+/// How long any one network step may take before the test fails.
+///
+/// Every step here completes in milliseconds. On 2026-12-03
+/// `mutual_tls_identifies_the_client_by_certificate_fingerprint` did not
+/// finish inside the gate, and because nothing bounded it the gate's 1800 s
+/// per-binary limit was what ended it, with no word on which step stalled. It
+/// did not recur in 300 idle runs and 200 runs with every CPU busy. A bound
+/// turns the next one into a failure that names the step, as `tls_reload.rs`
+/// has done since 2026-10-26.
+const STEP: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `f`, or a panic naming `what` if it has not finished within [`STEP`].
+async fn bounded<T>(what: &str, f: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(STEP, f)
+        .await
+        .unwrap_or_else(|_| panic!("{what}: no answer within {STEP:?}"))
+}
+
 async fn client(
     addr: std::net::SocketAddr,
     tls: ClientTlsConfig,
 ) -> Result<FlightServiceClient<Channel>, tonic::transport::Error> {
-    let ch = Channel::from_shared(format!("https://{addr}"))
+    let endpoint = Channel::from_shared(format!("https://{addr}"))
         .unwrap()
-        .tls_config(tls)?
-        .connect()
-        .await?;
+        .tls_config(tls)?;
+    let ch = bounded(&format!("connecting to {addr}"), endpoint.connect()).await?;
     Ok(FlightServiceClient::new(ch))
 }
 
@@ -113,7 +130,9 @@ async fn a_client_that_trusts_the_ca_connects_and_one_that_does_not_is_refused()
 
     let mut cfg = base_config(data.path(), &pki);
     cfg.auth.anonymous = yesno_server::config::Anonymous::Read;
-    let running = yesno_server::start(&cfg).await.unwrap();
+    let running = bounded("starting the server", yesno_server::start(&cfg))
+        .await
+        .unwrap();
     let addr = running.flight_addr;
 
     // Trusting the right CA, verifying the name the certificate carries.
@@ -123,7 +142,13 @@ async fn a_client_that_trusts_the_ca_connects_and_one_that_does_not_is_refused()
     let mut c = client(addr, ok)
         .await
         .expect("a trusting client must connect");
-    let info = c.get_flight_info(descriptor(1)).await.unwrap().into_inner();
+    let info = bounded(
+        "the trusting client's call",
+        c.get_flight_info(descriptor(1)),
+    )
+    .await
+    .unwrap()
+    .into_inner();
     assert_eq!(info.total_records, 0);
 
     // A *different* CA, not a malformed one. This is the case that matters:
@@ -138,12 +163,17 @@ async fn a_client_that_trusts_the_ca_connects_and_one_that_does_not_is_refused()
     // call — both are a refusal, and the test must accept either.
     if let Ok(mut c) = client(addr, wrong).await {
         assert!(
-            c.get_flight_info(descriptor(1)).await.is_err(),
+            bounded(
+                "the wrong-CA client's call",
+                c.get_flight_info(descriptor(1))
+            )
+            .await
+            .is_err(),
             "a client trusting the wrong CA was served"
         );
     }
 
-    running.shutdown().await;
+    bounded("shutting down", running.shutdown()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -168,7 +198,9 @@ async fn mutual_tls_identifies_the_client_by_certificate_fingerprint() {
         });
     cfg.validate(false).unwrap();
 
-    let running = yesno_server::start(&cfg).await.unwrap();
+    let running = bounded("starting the server", yesno_server::start(&cfg))
+        .await
+        .unwrap();
     let addr = running.flight_addr;
 
     let tls = ClientTlsConfig::new()
@@ -184,15 +216,20 @@ async fn mutual_tls_identifies_the_client_by_certificate_fingerprint() {
 
     // Reaching `handshake` at all proves the certificate resolved to a
     // principal: the interceptor refuses anything it cannot name.
-    let mut hs = c
-        .handshake(futures::stream::iter(
+    let mut hs = bounded(
+        "the handshake",
+        c.handshake(futures::stream::iter(
             Vec::<arrow_flight::HandshakeRequest>::new(),
-        ))
-        .await
-        .expect("handshake must succeed for an identified client")
-        .into_inner();
+        )),
+    )
+    .await
+    .expect("handshake must succeed for an identified client")
+    .into_inner();
     use futures::StreamExt;
-    let first = hs.next().await.unwrap().unwrap();
+    let first = bounded("the handshake's answer", hs.next())
+        .await
+        .unwrap()
+        .unwrap();
     let body = String::from_utf8_lossy(&first.payload).into_owned();
     assert!(
         body.contains("standby-b"),
@@ -207,13 +244,18 @@ async fn mutual_tls_identifies_the_client_by_certificate_fingerprint() {
         .domain_name("localhost");
     if let Ok(mut c) = client(addr, anon).await {
         assert!(
-            c.get_flight_info(descriptor(1)).await.is_err(),
+            bounded(
+                "the certificate-less client's call",
+                c.get_flight_info(descriptor(1))
+            )
+            .await
+            .is_err(),
             "a client with no certificate was served under require_client_auth"
         );
     }
 
     drop(c);
-    running.shutdown().await;
+    bounded("shutting down", running.shutdown()).await;
 }
 
 /// The half-configured shapes, which look like TLS and are not.
@@ -311,7 +353,7 @@ async fn an_unreadable_certificate_fails_at_startup() {
     c.server.flight.tls.cert = Some(data.path().join("absent.pem"));
     c.server.flight.tls.key = Some(data.path().join("absent.key"));
 
-    let msg = match yesno_server::start(&c).await {
+    let msg = match bounded("starting the server", yesno_server::start(&c)).await {
         Ok(_) => panic!("the server started with a certificate it cannot read"),
         Err(e) => format!("{e}"),
     };

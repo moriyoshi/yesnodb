@@ -7727,3 +7727,29 @@ the fix changes a recorded policy, so it waits for a decision.
   - LTM `database-apis-and-satellite-crates.md`.
 - **Left alone:** `GetFlightInfo` and every write still take the hop. A
   write must, because it waits on fsync.
+
+## 2026-12-03 -- `tls.rs` hung in the gate, and now bounds every step
+
+`gate.sh` on f4656b5 ended at the 1800 s per-binary limit (`exit status: 124`)
+in `yesno-server/tests/tls.rs`, with
+`mutual_tls_identifies_the_client_by_certificate_fingerprint` "running for
+over 60 seconds". That test calls no `DoGet`: it connects with a client
+certificate, runs a handshake, tries `get_flight_info` without a certificate,
+and shuts down. So the read change in that commit is not on its path.
+`gate-pg.sh` and `gate-mysql.sh` both passed on the same tree.
+
+**It does not reproduce**: 10 runs through cargo, then the binary itself 300
+times in sequence on an idle host and 200 times (all five tests,
+`--test-threads=5`) with a busy loop on every CPU, each under a 20 s
+`timeout`. All passed, each taking about 0.05 s. The cause is not known,
+which is the `tls_reload.rs` situation of 2026-10-26 again: every network
+step in the file was awaited with no bound, so a stall anywhere became a gate
+that ended only at the binary limit and said nothing about which step.
+
+**The fix is the same one**: `bounded( what, f )`, a 30 s
+`tokio::time::timeout` that panics naming the step, around `start`, the
+`connect` in `client()`, each `get_flight_info`, the handshake and its first
+answer, and `shutdown` (whose own listener grace is 10 s here). No assertion
+is loosened. Shown to be wired by setting the bound to 1 ms, which failed the
+three server tests with `starting the server: no answer within 1ms`; restored,
+20 runs out of 20 pass.
