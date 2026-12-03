@@ -36,6 +36,15 @@ What this does not cover: remote files, which Microsoft excludes explicitly and 
 
 **Windows locks are mandatory, and `std`'s `try_lock` locks the whole file.** So while a database is open, any other process reading `LOCK` gets `Err` 33, `ERROR_LOCK_VIOLATION`. `LOCK` holds the 8-byte open epoch. Server snapshots already exclude `LOCK` as process-local, but a plain copy of the data directory does not. That is exactly what `crash_acknowledged.rs`'s `crash_image` does, and it is the one test that fails for this reason. The choice is open: lock a byte range past the end of the file with `LockFileEx` directly, keep the epoch in a file of its own, or have copies skip `LOCK`.
 
+**The byte-range shape was measured and works.** The construction: `LockFileEx(LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY)` on one byte at offset 2^63 - 1, through a hand-declared `extern "system"`. The results:
+
+- A second handle in the same process is refused, so the lock is per handle, as `flock` is.
+- It is free once the holder unlocks, drops the handle, or is killed. No delay was observable after a kill.
+- While it is held, another process reads the 8-byte epoch and `std::fs::copy` copies the file.
+- Under `std`'s whole-file lock the same read fails with `Err` 33.
+
+**A refusal comes back as `Err` 33, not as `WouldBlock`.** `std` maps 33 to `WouldBlock` for its own `try_lock`. A hand-written lock must do the same, or `acquire_lock` reports a held database as `LockUnavailable` instead of `AlreadyOpen`.
+
 ## NTFS zero-fills up to a far write unless the file is sparse
 
 `set_len` on NTFS moves the end of file but not the valid data length. A write past the valid data length zero-fills the gap **synchronously**. The store grows shard files to whole 1 GiB segments, so this sits directly on the checkpoint path.
@@ -75,15 +84,89 @@ Marking the shard file sparse when it is opened writable fixes this. Sparse file
 | Windows, whole binary in parallel | 24–27 | 262 464 to 279 744 B |
 | Linux, alone or in parallel | 96–107 | 243 864 to 245 304 B |
 
-So **the bound has about 5% headroom even on Linux**, and a checkpoint three to four times slower crosses it. The likely contributors are `FlushFileBuffers`, measured at 4–41 ms against about 3 ms on Linux above, and Defender scanning the scratch directory. Neither was separated from the other: a Defender exclusion for the build directory was not added, because it changes the host's security settings.
+So **the bound has about 5% headroom even on Linux**, and a checkpoint three to four times slower crosses it.
+
+**Unmapped flushing is not the cause; mapped flushing is, as the next section shows.** The first version of this note guessed `FlushFileBuffers` from the 4–41 ms flushes in the zero-fill table. A second guess ruled flushing out from the measurement below, which used **unmapped** 64 MiB files, and that was wrong in the other direction. Each of `n` threads writes 4 KiB to its own unmapped 64 MiB file and calls `sync_data`, for 3 s:
+
+| `n` | Windows p50 / p90 / p99 | Linux p50 / p90 / p99 |
+|---|---|---|
+| 1 | 0.84 / 1.37 / 2.24 ms | 3.50 / 4.06 / 4.31 ms |
+| 4 | 3.22 / 3.61 / 8.08 ms | 5.72 / 6.11 / 7.01 ms |
+| 16 | 4.13 / 4.38 / 9.16 ms | 5.89 / 6.35 / 7.29 ms |
+
+**Defender is not the cause either.** With the user's agreement, `C:\yw` was excluded with `Add-MpPreference -ExclusionPath` for one set of runs, then removed again, and `Get-MpPreference` showed no exclusion afterwards. `TMP` and `TEMP` pointed at `C:\yw\tmp`, because the tests use `std::env::temp_dir()`. A baseline in the same place came first, so only Defender differed.
+
+| Runs | `MsMpEng` CPU per run | `concurrency` checkpoints / peak | gap test, staggered against plain |
+|---|---|---|---|
+| baseline | 7–16 s | 20–23 / 270–276 KB | about 2.07 s against 2.29 s |
+| `C:\yw` excluded | 0.2–1.8 s | 21–22 / 270–277 KB | about 2.0–2.3 s, still failing |
+
+Two of the baseline runs reported two failures rather than one. Their names were not captured, and they did not recur in any later run.
+
+## The cause: on Windows a flush walks the file's whole mapping
+
+`FlushFileBuffers` on a file that has a live mapping costs in proportion to the **total mapped bytes of that file**. Concurrent flushes of mapped files serialize system-wide. Without a mapping, file length does not matter.
+
+**Construction.** Each of `n` threads owns a non-sparse file and loops: a 4 KiB sequential write, then `sync_data`. The run lasts 3 s.
+
+| File, mapping | `n` = 1 | `n` = 16 |
+|---|---|---|
+| 64 MiB, unmapped | 1 060/s, p50 0.81 ms | 4 014/s, p50 4.3 ms |
+| 64 MiB, mapped | 847/s, p50 1.13 ms | 503/s, p50 31.7 ms |
+| 256 MiB, mapped | 470/s, p50 2.06 ms | 129/s, p50 126 ms |
+| 1 GiB, unmapped | 828/s, p50 1.0 ms | 3 848/s, p50 4.4 ms |
+| 1 GiB, mapped | 299/s, p50 3.31 ms | 65/s, p50 248 ms |
+| 4 GiB, unmapped | 1 136/s | 3 795/s |
+| 4 GiB, mapped | 292/s, p50 3.34 ms | 65/s, p50 252 ms |
+
+- On Linux the 1 GiB mapped case runs at 3.6 / 5.9 ms p50, the same as unmapped. This host's fsync is simply slower than vienne's unmapped flush.
+- The cost stopped growing between 1 GiB and 4 GiB. That was not investigated.
+- The earlier sparse-versus-allocation matrix had suggested allocation. It was confounded: every arm there was a mapped 1 GiB file, so every arm collapsed to about 65/s at 16 threads, rewrites into allocated blocks of a non-sparse file included.
+
+**This is what made checkpoints slow.** The page store maps 1 GiB segments, and `commit.run()` calls `sync_data` three times per shard checkpoint. With the scratch copy's `SEGMENT_SIZE` set to 64 MiB, the whole parallel lib run (**1 042 of 1 042**) and the `concurrency` binary (**15 of 15**) passed twice each on Windows. The concurrency test managed 85–88 checkpoints with a 244 KB peak, matching Linux's 96–107 and 244 KB.
+
+**But smaller segments are not the fix.** One flushing thread, 1 GiB file:
+
+| Durability step | `n` = 1 | `n` = 16 | Stale reads through the map |
+|---|---|---|---|
+| mapped, `sync_data` (today) | 293/s, p50 3.3 ms | 65/s, p50 252 ms | 0 |
+| only a 64 MiB view mapped | 741–843/s, p50 1.2 ms | 503/s, p50 32 ms | 0 |
+| **sixteen 64 MiB views** covering the file | 297/s, p50 3.3 ms | 64/s, p50 252 ms | 0 |
+| writes and flush through a separately opened handle | 159/s, p50 6.2 ms | 34/s, p50 496 ms | 0 |
+| `NtFlushBuffersFileEx( FLUSH_FLAGS_FILE_DATA_SYNC_ONLY )` | 301/s, p50 3.3 ms | 65/s, p50 249 ms | 0 |
+| writes on a `FILE_FLAG_WRITE_THROUGH` handle, no flush | 17 223/s, p50 54 us | 68 482/s, p50 220 us | 0 |
+
+- **The cost follows the file's total mapped bytes, not one view's**, so a production shard that has grown to 1 GiB pays the full cost whatever the segment size. The test suite's databases stay small, which is why 64 MiB segments made it pass.
+- **Flushing through another handle is worse.** It seems to flush the same section and pay twice.
+- **Data-sync-only flushing changes nothing.**
+- **Write-through avoids the flush and stays coherent with the map**, but 54 us is quick for data to reach flash. Whether it is durable on this drive needs a power-loss test, not a timing.
+
+So a Windows port's real design question is the durability path. Today it is three `FlushFileBuffers` per shard checkpoint on a mapped file. A port could make the page-store writes write-through, keeping a flush only where metadata changes (`set_len` growth), and verify that with a power-loss test. Or it could accept the cost and document that a Windows host checkpoints concurrently at roughly 65 flushes per second, machine-wide.
 
 ## What a port would still have to do
 
 - **In `yesno-core`, the changes above as real code.** Each needs a decision rather than just the scratch version:
   - the `LOCK` lock shape;
   - whether `pid_is_live` on Windows keeps the pid half of the liveness disjunction at all. No old Windows build without lock files exists, so the lock alone could be authoritative there;
-  - a Windows `punch` via `FSCTL_SET_ZERO_DATA`.
-- **Not tried yet:** the server crates on Windows (`yesno-server`, `yesno-server-utils`, `yesno-operator`, `yesno-datafusion`, `yesno-e2e`). With MSVC now installed their C build scripts (`ring`, `aws-lc-sys`, `zstd-sys`) can run there. `aws-lc-sys` may also want NASM or CMake.
+  - a Windows `punch` via `FSCTL_SET_ZERO_DATA`;
+  - **the durability path**: write-through page-store writes, verified by a power-loss test, or the documented cost of flushing a mapped file. See "The cause" above. This is the largest of the four.
+- **The server-side crates, checked on the host with MSVC.**
+  - The C build scripts (`ring`, `aws-lc-sys`, `zstd-sys`) built with the VS 2022 Build Tools alone, no NASM or CMake.
+  - `yesno-flight` and `yesno-datafusion` type-check clean on Windows, tests included.
+  - `cargo test -p yesno-flight --all-features` passes **77 of 77** on Windows, on the scratch core above. That covers the in-process Flight server over TCP, write transactions, read-your-writes, ticket consistency and the reactor test.
+  - `yesno-server`, `yesno-server-utils`, `yesno-operator` and `yesno-e2e` all stop in `yesno-channel`, which `yesno-server` reaches through its non-optional `yesno-plugin` dependency.
+  - With both crates compiled empty on Windows (`#![cfg(unix)]` at the crate root, scratch only), `yesno-server` has **110 errors in 8 files**:
+
+    | File | Errors | What it is |
+    |---|---|---|
+    | `local_transport.rs` | 52 | gRPC over a Unix socket with `SO_PEERCRED` (`ucred`, `uid_t`, `MSG_DONTWAIT`). A named pipe identifies its client differently (`GetNamedPipeClientProcessId`, impersonation) |
+    | `plugin.rs`, plus 2 in `config.rs` and 1 in `lifecycle.rs` | 35 | the plugin channel; gate it off |
+    | `control.rs` | 13 | the Unix control socket, plus `dev`/`ino` file identity (`GetFileInformationByHandle` on Windows) |
+    | `sparse.rs` | 4 | `SEEK_HOLE`/`SEEK_DATA` hole-aware copying (`FSCTL_QUERY_ALLOCATED_RANGES` on Windows) |
+    | `snapshot.rs` | 3 | `st_blocks` for allocated size (`GetCompressedFileSizeW`) |
+    | `snapshot/ebs.rs` | 1 | `tokio::fs::symlink`; the provider is Linux by nature |
+
+    Signal handling produced no error, so it is already gated. The binaries were not reached, because the library failed first.
 - **Unix-only by design:**
   - `yesno-channel` and `yesno-plugin` (`SCM_RIGHTS` fd passing). The Windows analogue is sketched in `plugin-shape-performance.md`;
   - the server's Unix control socket (named pipe or loopback TCP on Windows);

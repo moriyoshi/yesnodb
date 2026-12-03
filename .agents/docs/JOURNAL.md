@@ -7824,3 +7824,47 @@ passes 1 326 of 1 329 on Windows:
 
 The numbers, constructions and open decisions are in
 `LTM/windows-port-feasibility.md`.
+
+**Second addendum: locks, flushes, Defender, and the server crates.**
+
+- **The `LOCK` alternative works.** A `LockFileEx` lock on one byte at
+  2^63 - 1 keeps per-handle exclusion and is released when its holder is
+  killed, and it leaves the epoch readable and copyable. A refusal comes
+  back as `Err` 33, which must be mapped to `WouldBlock`.
+- **Flushing is not why checkpoints are slow; the first addendum guessed
+  wrong.** Windows `sync_data` is faster than this Linux host's at p50
+  (0.84 ms against 3.5 ms with one writer). Defender's `MsMpEng` used 16.4 s
+  of CPU during a 17.9 s parallel run of the `concurrency` binary, so it is
+  the leading suspect. Proving it needs an exclusion or a Dev Drive, which is
+  the user's call.
+- **The server crates on MSVC.** The C build scripts built without NASM or
+  CMake. `yesno-flight` passes 77 of 77 tests on Windows. `yesno-server`
+  shows 110 errors in 8 files once the fd-passing crates are compiled empty;
+  most are the Unix-socket transport (52) and the plugin channel (35).
+
+The details are in `LTM/windows-port-feasibility.md`.
+
+**Third addendum: why Windows checkpoints are slow, after two wrong guesses.**
+
+Defender was excluded from `C:\yw` for one set of runs, with the user's
+agreement, and the exclusion was removed afterwards. Its CPU fell from 7–16 s
+to 0.2–1.8 s per run, but checkpoints did not speed up, so the second guess
+was wrong too.
+
+The cause: on Windows, `FlushFileBuffers` on a file with a live mapping costs
+in proportion to the file's total mapped bytes, and such flushes serialize
+across the machine.
+
+- With 16 flushers on mapped 1 GiB files, the machine manages 65 flushes per
+  second in total (p50 248 ms). Unmapped, it manages 3 848.
+- Mapping the same file as sixteen 64 MiB views costs the same as one 1 GiB
+  view.
+- The page store maps 1 GiB segments and flushes three times per shard
+  checkpoint. With the scratch `SEGMENT_SIZE` at 64 MiB, the whole parallel
+  lib run and the `concurrency` binary pass on Windows, because the tests'
+  databases stay small. A grown shard would not be helped.
+- `FILE_FLAG_WRITE_THROUGH` writes avoid the flush (p50 54 us) and stay
+  coherent with the map, but their durability needs a power-loss test.
+
+The durability path is the port's real design question. Tables are in
+`LTM/windows-port-feasibility.md`.
