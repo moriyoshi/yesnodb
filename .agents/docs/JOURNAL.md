@@ -7753,3 +7753,74 @@ answer, and `shutdown` (whose own listener grace is 10 s here). No assertion
 is loosened. Shown to be wired by setting the bound to 1 ms, which failed the
 three server tests with `starting the server: no answer within 1ms`; restored,
 20 runs out of 20 pass.
+
+## 2026-12-03 -- What stands between yesnodb and Windows: a survey
+
+Prompted by an amd64 Windows host (`vienne.local`, Windows 11 build 26200)
+becoming available. No code was changed; this records what a port would have
+to settle, so the survey need not be repeated.
+
+**Type-checking for `x86_64-pc-windows-msvc`** from this aarch64 Linux host
+(`rustup target add`, `cargo check --lib --bins --all-features`, Rust 1.100.1):
+
+- `yesno-core` fails on exactly two errors, both `std::os::fd` in
+  `db/readers.rs`'s hand-declared `flock`. With those two calls replaced by
+  `File::try_lock` / `File::unlock` (stable since 1.89; `flock(LOCK_EX|LOCK_NB)`
+  on Unix and `LockFileEx` on Windows, both per open handle, so the property
+  the comment rests on, that two opens in one process conflict, survives) on a
+  scratch copy, `yesno-core`, `yesno-arrow`, `yesno-wire`, `yesno-eval`,
+  `yesno-flight`, `yesno-tantivy` and `yesno-opencl` all type-check clean.
+- A type-check does not link, so it cannot see the hand-declared `extern "C"`
+  `kill` behind `pid_is_live` in the same file, which does not exist on
+  Windows. The pid half of the liveness disjunction needs a Windows answer, and
+  "always live" is not one: it would make every slot unreclaimable.
+- `yesno-channel` and `yesno-plugin` fail on 20 errors each, all Unix fd
+  passing (`SCM_RIGHTS`, `msghdr`, `CMSG_*`, `poll`). The Windows analogue is
+  sketched in `LTM/plugin-shape-performance.md` (`DuplicateHandle`, with a
+  different handshake).
+- `yesno-server`, `yesno-server-utils`, `yesno-operator`, `yesno-datafusion`
+  and `yesno-e2e` stop at C build scripts (`ring`, `aws-lc-sys`, `zstd-sys`)
+  that need a Windows C toolchain, so their own errors can only be counted on
+  the Windows host.
+
+**What compiles but means something else on Windows**, found by reading:
+
+- **The page store's coherence premise.** `store/segment.rs`'s module comment
+  says reads go through a `PROT_READ` `MAP_SHARED` mapping while writes go
+  through `pwrite`, and that this "relies on `pwrite` and `MAP_SHARED` being
+  coherent through a unified page cache -- true on Linux and macOS, not
+  portable to Windows." Microsoft documents mapped views as not guaranteed
+  coherent with `ReadFile`/`WriteFile`. This is the decision a port turns on:
+  either the premise is measured to hold for local NTFS cached I/O and that is
+  written down as the platform contract, or the Windows write path changes.
+- **`wal/writer.rs`'s `sync_parent`** opens the directory with `File::open`,
+  which fails on Windows without `FILE_FLAG_BACKUP_SEMANTICS`, so every WAL
+  rollover would fail there.
+- **Removing and renaming files that are open or mapped** (WAL generations,
+  the rollover rename) depends on share modes and on whether `std` uses POSIX
+  delete semantics. That needs testing on the host rather than reasoning.
+- In `yesno-server`: the Unix control socket, `SIGHUP` certificate reload,
+  `0o600` permission checks on secrets, and the LVM and EBS snapshot
+  providers, which are Linux by nature.
+
+**Addendum, the same day: measured on the Windows host.** The user chose
+"measure first". The coherence premise in `store/segment.rs` holds on local
+NTFS. A standalone `memmap2` crate found 0 stale reads in about 170 M checks
+across one thread, 4 and 12 reader threads, and two processes, including
+across `set_len` growth.
+
+NTFS synchronously zero-fills up to a write past the valid data length:
+87–178 ms for a 4 KiB write at 256–1000 MiB into a 1 GiB `set_len` file. A
+sparse file removes that.
+
+With a scratch patch (`try_lock`, a Windows `pid_is_live`, `seek_write`, a
+backup-semantics directory sync, sparse shard files), `yesno-core`'s suite
+passes 1 326 of 1 329 on Windows:
+
+- one failure is `LOCK`: Windows locks are mandatory, so copying an open
+  database's directory fails on it;
+- two are timing bounds that a checkpoint three to four times slower crosses
+  under parallel load. One of them has only 5% headroom on Linux too.
+
+The numbers, constructions and open decisions are in
+`LTM/windows-port-feasibility.md`.

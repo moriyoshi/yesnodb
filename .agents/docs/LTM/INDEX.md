@@ -64,6 +64,7 @@ Documents arrive here two ways:
 | [Chunk-Local Patch Writes](./chunk-local-patch-writes.md) | The `patch_chunk` operation and its WAL record, the live/replay agreement it is designed around, and the durable ingest measurement that justified it. |
 | [Contiguous Dense Span Extents](./contiguous-dense-span-extents-plan.md) | DONE for the dense case: shrinking the bitmap slot to exactly its payload and moving the extent trailer to a table at the slab-body tail made consecutive payloads adjacent and page-aligned ( 0 of 63 adjacent pairs to 63 of 63 ), so a dense window is lent rather than gathered. Records why both deferred decisions turned out moot, and why the larger shared-region variant is closed -- first for the wrong reason, then correctly. |
 | [Redis-backed Cache Performance](./redis-backed-cache-performance-20261002.md) | Reproducible 8 MiB and 512 KiB half-dense cache read comparison against Redis 7.4.10 over loopback, with durability-matched but API-asymmetric overwrite timings and the Flight socket tail. |
+| [Windows Port Feasibility](./windows-port-feasibility.md) | Measured on a Windows 11 host: the page store's `pwrite`/shared-map coherence premise holds on local NTFS, file semantics a port leans on (rename, delete, directory sync, mandatory locks), NTFS zero-fill and the sparse fix, and yesno-core's suite at 1 326 of 1 329 under a scratch patch. |
 
 ## Preserved Source
 
