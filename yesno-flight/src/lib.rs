@@ -24,11 +24,19 @@
 //! reason: there is no bidirectional use case that `do_get` plus `do_put` does
 //! not already cover.
 //!
-//! # Page faults must not run on the reactor
+//! # Page faults are bounded on the reactor
 //!
 //! A yesno read can take a major page fault on the mmap, parking a reactor
-//! thread for 100 us to 10 ms. Every read here goes through `spawn_blocking`
-//! onto a bounded channel, which also supplies backpressure.
+//! thread for 100 us to 10 ms. Until 2026-12-03 every read therefore went
+//! through `spawn_blocking`, and that hop was most of a small read's cost:
+//! about four thread switches, twice the server CPU of an inline read, and a
+//! p90 of 95-240 us against 48 us. A `do_get` now **starts** a bare-key read
+//! on the worker and lets it visit at most `INLINE_READ_CHUNKS` chunks there
+//! (about 128 KiB of store). A read that has not finished by then, and every
+//! expression read, continues on `spawn_blocking` onto a bounded channel,
+//! which also supplies backpressure. The fault exposure on the reactor is that
+//! bound, not zero. Everything else that reads or writes still goes through
+//! `spawn_blocking` whole.
 
 use std::sync::Arc;
 
@@ -75,7 +83,7 @@ fn windowed_source(
     snap: &yesno_core::Snapshot,
     t: &Ticket,
     from: yesno_core::Prefix48,
-) -> std::result::Result<yesno_core::stream::BoxedStream, Status> {
+) -> std::result::Result<Window, Status> {
     match &t.expr {
         // **A bare-key expression is not a filter**, and materializing it is
         // pure loss: `Ticket::with_expr` inherits `whole_key`'s full window, so
@@ -94,7 +102,7 @@ fn windowed_source(
         // expression, the expression is the authority. `do_get` refuses a
         // ticket whose two keys disagree before it gets here, so this is the
         // same key either way, said in the place that would otherwise be wrong.
-        Some(AnyExpr::Set(SetExpr::Key(k))) => Ok(Box::new(
+        Some(AnyExpr::Set(SetExpr::Key(k))) => Ok(Window::Key(
             snap.key_stream_prefix_range(*k, from, t.prefix_hi)
                 .map_err(engine_status)?,
         )),
@@ -106,13 +114,68 @@ fn windowed_source(
             );
             let mut s = set.stream();
             yesno_core::stream::ChunkStream::seek(&mut s, from).map_err(engine_status)?;
-            Ok(Box::new(s))
+            Ok(Window::Set(s))
         }
         // A bare key, or a sort already answered above.
-        _ => Ok(Box::new(
+        _ => Ok(Window::Key(
             snap.key_stream_prefix_range(t.key, from, t.prefix_hi)
                 .map_err(engine_status)?,
         )),
+    }
+}
+
+/// What [`windowed_source`] walks: a key's restricted stream, or a computed
+/// set's.
+///
+/// **An enum, not a `BoxedStream`, because a read can change threads part way
+/// through.** `do_get` starts a small read on the async worker and moves the
+/// rest to the blocking pool ( see [`ReadBatches`] ), so the source has to be
+/// `Send`, and `BoxedStream` is `Box<dyn ChunkStream>` without it. Both
+/// variants are concrete types that are.
+///
+/// Every method of the trait is forwarded, the defaulted ones included: the
+/// default `stats` and `cardinality_dyn` would quietly answer "no information"
+/// and materialize, which is the trap `BoxedStream`'s own impl documents.
+#[cfg(feature = "server")]
+enum Window {
+    Key(yesno_core::KeyStream),
+    Set(yesno_core::stream::SetStream),
+}
+
+#[cfg(feature = "server")]
+macro_rules! window_forward {
+    ($self:ident, $s:ident => $e:expr) => {
+        match $self {
+            Window::Key($s) => $e,
+            Window::Set($s) => $e,
+        }
+    };
+}
+
+#[cfg(feature = "server")]
+impl yesno_core::ChunkStream for Window {
+    fn next_chunk(
+        &mut self,
+    ) -> yesno_core::Result<Option<(yesno_core::Prefix48, yesno_core::Container)>> {
+        window_forward!(self, s => s.next_chunk())
+    }
+    fn seek(&mut self, prefix: yesno_core::Prefix48) -> yesno_core::Result<()> {
+        window_forward!(self, s => s.seek(prefix))
+    }
+    fn peek_prefix(&mut self) -> yesno_core::Result<Option<yesno_core::Prefix48>> {
+        window_forward!(self, s => s.peek_prefix())
+    }
+    fn cardinality_hint(&self) -> (u64, Option<u64>) {
+        window_forward!(self, s => s.cardinality_hint())
+    }
+    fn stats(&self) -> yesno_core::stream::StreamStats {
+        window_forward!(self, s => s.stats())
+    }
+    fn next_cardinality(&mut self) -> yesno_core::Result<Option<(yesno_core::Prefix48, u64)>> {
+        window_forward!(self, s => s.next_cardinality())
+    }
+    fn cardinality_dyn(&mut self) -> yesno_core::Result<u64> {
+        window_forward!(self, s => s.cardinality_dyn())
     }
 }
 
@@ -1646,6 +1709,633 @@ impl YesnoFlightService {
     }
 }
 
+/// How many chunks a `do_get` read may visit on the async worker before the
+/// rest of it moves to the blocking pool.
+///
+/// **Why a read starts on the worker at all.** Handing every read to
+/// `spawn_blocking` cost a small `DoGet` about four thread switches where
+/// `ListActions` takes one: the request bounced from the worker that received
+/// it to a blocking-pool thread and back to whichever worker tokio woke. At
+/// c=1 that doubled server CPU per read ( 53-70 us against 25-26 us inline )
+/// and put the p90 at 95-240 us against 48 us; under load at c=64, inline
+/// reads cost 17-19 us of server CPU against 27 us and served 9-20% more
+/// ( measured 2026-12-03, JOURNAL *Where a small DoGet's 0.3 ms goes* ).
+///
+/// **Why only so far.** The blocking pool exists because a read may fault
+/// the mmap, and a reactor thread parked on a major fault stalls every task
+/// queued behind it. This bound keeps that exposure to what a small read
+/// touches: a chunk's payload is at most 8 KiB, so the worker reads at most
+/// about 128 KiB of the store. A scan longer than that, which is where a cold
+/// store's faults would be, continues on the blocking pool from where the
+/// worker stopped.
+#[cfg(feature = "server")]
+const INLINE_READ_CHUNKS: usize = 16;
+
+/// One item of a read's answer: a batch, or the status the read failed with.
+#[cfg(feature = "server")]
+type ReadItem = Result<RecordBatch, Status>;
+
+/// What one [`ReadBatches::step`] produced.
+#[cfg(feature = "server")]
+enum ReadStep {
+    Item(ReadItem),
+    /// The answer is complete.
+    Done,
+    /// The budget ran out before the next item. Nothing was consumed, so
+    /// the read resumes exactly here.
+    OutOfBudget,
+}
+
+/// Takes `n` from a budget, or refuses without taking anything. `None` is
+/// unlimited.
+#[cfg(feature = "server")]
+fn spend(budget: &mut Option<usize>, n: usize) -> bool {
+    match budget {
+        None => true,
+        Some(left) if *left >= n => {
+            *left -= n;
+            true
+        }
+        Some(_) => false,
+    }
+}
+
+/// **A `do_get` answer, produced one batch per step.**
+///
+/// Until 2026-12-03 this was one closure on the blocking pool, sending each
+/// batch down a channel. It is a state machine so that a read can **change
+/// threads between batches**: `do_get` steps it on the async worker under
+/// [`INLINE_READ_CHUNKS`], and if the answer is not finished by then it moves
+/// the same value, mid-walk, to `spawn_blocking`. Every field is therefore
+/// `Send`, which is why the chunk source is a [`Window`].
+///
+/// Each phase spends the budget **before** doing the work it pays for, so
+/// [`ReadStep::OutOfBudget`] leaves the state exactly where it was.
+#[cfg(feature = "server")]
+struct ReadBatches {
+    t: Ticket,
+    /// Held for the whole walk, as the closure held it: the snapshot is what
+    /// keeps the ticket's version readable.
+    snap: Option<yesno_core::Snapshot>,
+    phase: ReadPhase,
+}
+
+#[cfg(feature = "server")]
+enum ReadPhase {
+    /// The snapshot is not open yet.
+    Open {
+        db: Arc<Db>,
+        leases: LeaseMap,
+        leased: Option<yesno_core::Snapshot>,
+    },
+    /// The bitvector arm, lending contiguous windows without copying.
+    Lend {
+        schema: SchemaRef,
+        lent: u64,
+    },
+    /// The bitvector arm, staging masks for what could not be lent.
+    Masks {
+        masks: yesno_arrow::MaskStream<Window>,
+        schema: SchemaRef,
+        staged: Vec<u8>,
+        offsets: Vec<i32>,
+        emitted: u64,
+    },
+    /// The container wire.
+    Containers {
+        src: Window,
+        builder: yesno_arrow::ContainerBatchBuilder,
+        chunks: u64,
+        batches: u64,
+    },
+    /// The ordinal wire. `ready` holds full batches cut from one chunk, which
+    /// can carry up to eight of them.
+    Ordinals {
+        src: Window,
+        schema: SchemaRef,
+        buf: Vec<u64>,
+        ready: std::collections::VecDeque<RecordBatch>,
+        rows: u64,
+        batches: u64,
+    },
+    Done,
+}
+
+/// The next chunk inside the ticket's window, with a failure already turned
+/// into the status the client sees.
+///
+/// Positioned at or past `prefix_lo` by construction -- the restricted stream
+/// starts there and the materialized one was sought -- so only the upper bound
+/// needs enforcing here. The expression arm's stream is not bounded above at
+/// all, which is why this ends the walk rather than asserting.
+#[cfg(feature = "server")]
+fn next_in_window(
+    src: &mut Window,
+    t: &Ticket,
+) -> std::result::Result<Option<(yesno_core::Prefix48, yesno_core::Container)>, Status> {
+    match yesno_core::ChunkStream::next_chunk(src) {
+        Ok(Some((prefix, _))) if prefix >= t.prefix_hi => Ok(None),
+        Ok(v) => Ok(v),
+        Err(e) => {
+            tracing::warn!(error = %e, "Flight read evaluation failed");
+            Err(engine_status(e))
+        }
+    }
+}
+
+/// One batch of the bitvector wire from staged mask bytes.
+#[cfg(feature = "server")]
+fn mask_batch(schema: &SchemaRef, staged: &mut Vec<u8>, offsets: &mut Vec<i32>) -> RecordBatch {
+    let values = arrow_array::BinaryArray::new(
+        yesno_arrow::arrow_buffer::OffsetBuffer::new(
+            yesno_arrow::arrow_buffer::ScalarBuffer::from(std::mem::replace(offsets, vec![0])),
+        ),
+        std::mem::take(staged).into(),
+        None,
+    );
+    RecordBatch::try_new(schema.clone(), vec![Arc::new(values)])
+        .expect("one binary column of the declared type")
+}
+
+/// One batch of the ordinal wire.
+#[cfg(feature = "server")]
+fn ordinal_batch(schema: &SchemaRef, values: Vec<u64>) -> RecordBatch {
+    // `UInt64Array::new(.., None)` and not `from(vec)`: the latter builds a
+    // validity buffer this schema forbids.
+    let arr = UInt64Array::new(values.into(), None);
+    RecordBatch::try_new(schema.clone(), vec![Arc::new(arr)])
+        .expect("one column of the declared type")
+}
+
+#[cfg(feature = "server")]
+impl ReadBatches {
+    fn new(t: Ticket, db: Arc<Db>, leases: LeaseMap, leased: Option<yesno_core::Snapshot>) -> Self {
+        ReadBatches {
+            t,
+            snap: None,
+            phase: ReadPhase::Open { db, leases, leased },
+        }
+    }
+
+    /// Whether this read may start on the async worker.
+    ///
+    /// **A bare key only.** Its walk is bounded by the chunks it visits, which
+    /// is what the budget counts. An expression is lowered and materialized
+    /// ( `collect_set` ), or evaluated to a vector or a number, before its
+    /// first chunk exists, and that work is unbounded in the size of every key
+    /// the expression names -- it goes to the blocking pool from the start.
+    fn starts_inline(&self) -> bool {
+        matches!(self.t.expr, None | Some(AnyExpr::Set(SetExpr::Key(_))))
+    }
+
+    fn is_done(&self) -> bool {
+        matches!(self.phase, ReadPhase::Done)
+    }
+
+    /// Ends the read with `status` as its last item.
+    fn fail(&mut self, status: Status) -> ReadStep {
+        self.phase = ReadPhase::Done;
+        ReadStep::Item(Err(status))
+    }
+
+    /// Produces the next item, spending at most `budget` chunks.
+    fn step(&mut self, budget: &mut Option<usize>) -> ReadStep {
+        loop {
+            match &mut self.phase {
+                ReadPhase::Done => return ReadStep::Done,
+                ReadPhase::Open { .. } => {
+                    if !spend(budget, 1) {
+                        return ReadStep::OutOfBudget;
+                    }
+                    let ReadPhase::Open { db, leases, leased } =
+                        std::mem::replace(&mut self.phase, ReadPhase::Done)
+                    else {
+                        unreachable!("matched above")
+                    };
+                    if let Some(item) = self.open(&db, &leases, leased) {
+                        return item;
+                    }
+                }
+                ReadPhase::Lend { schema, lent } => {
+                    let t = &self.t;
+                    let snap = self.snap.as_ref().expect("opened before lending");
+                    // **The borrowed path first.** A window whose chunks are contiguous on
+                    // disk is lent as one buffer, so the batch is built without copying a
+                    // byte of payload -- measured 9x on that step. Anything the store will
+                    // not vouch for ( a gap, a memtable override, a non-bitmap chunk ) comes
+                    // back `None` and falls through to the staging walk below, which is
+                    // correct for every window.
+                    //
+                    // **Only for a bare-key ticket.** `dense_span` lends what the *key* holds
+                    // on disk, and an expression's answer is computed -- so lending here for
+                    // a filtered ticket returns the unfiltered key, which is a wrong answer
+                    // and a superset. This file already warned about the shape eighty lines
+                    // above: "when the ticket carries a filter it is the authority, not
+                    // `t.key`", and the borrow loop was added ignoring it. Found by a review
+                    // from a neighbouring session, not by a test: every bitvector test was a
+                    // bare-key one, so the whole borrow path was exercised only where
+                    // `t.key` happened to be the right answer.
+                    if t.expr.is_none() && *lent < t.prefix_hi {
+                        let end = (*lent + BITVECTOR_CHUNKS_PER_BATCH as u64).min(t.prefix_hi);
+                        if !spend(budget, (end - *lent) as usize) {
+                            return ReadStep::OutOfBudget;
+                        }
+                        // The store says how far it could go, which is not always `end`: a
+                        // slab body holds 254 chunks, so a fixed window straddles a boundary
+                        // roughly every fourth time and comes back short. Advancing by what
+                        // was covered keeps every later slab borrowable, where treating a
+                        // short answer as a refusal gathered all of them.
+                        if let Some((buf, covered)) =
+                            yesno_core::unstable_arrow::dense_span(snap, t.key, *lent, end)
+                        {
+                            let n = (covered - *lent) as usize;
+                            let offsets: Vec<i32> = (0..=n)
+                                .map(|i| (i * yesno_core::BITMAP_BYTES) as i32)
+                                .collect();
+                            let values = arrow_array::BinaryArray::new(
+                                yesno_arrow::arrow_buffer::OffsetBuffer::new(
+                                    yesno_arrow::arrow_buffer::ScalarBuffer::from(offsets),
+                                ),
+                                buf,
+                                None,
+                            );
+                            let rb = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)])
+                                .expect("one binary column of the declared type");
+                            *lent = covered;
+                            if *lent >= t.prefix_hi {
+                                tracing::debug!(
+                                    chunks = t.prefix_hi - t.prefix_lo,
+                                    "Flight read lent a bitvector without copying"
+                                );
+                                self.phase = ReadPhase::Done;
+                            }
+                            return ReadStep::Item(Ok(rb));
+                        }
+                    }
+                    if *lent >= t.prefix_hi {
+                        // Only an empty lend reaches here; a lend that covers the window
+                        // ends the read above.
+                        self.phase = ReadPhase::Done;
+                        return ReadStep::Done;
+                    }
+                    // `dense` takes an **inclusive** upper bound where the ticket's window is
+                    // half-open, hence the `- 1`. Resumed from where the borrow stopped,
+                    // because restarting at `prefix_lo` would resend chunks already lent and
+                    // a consumer counts values from the stream's start.
+                    //
+                    // **The inner stream has to be positioned, not only the mask's lower
+                    // bound.** `MaskStream::dense` decides which prefixes it *emits*; it pulls
+                    // the stream from wherever that stream happens to be. A resumed bound over
+                    // an unpositioned stream shifted every value by the number of chunks
+                    // already lent, which the differential test caught: its chunk 3 holds a
+                    // contiguous range and is therefore a *run*, so the borrow stopped after
+                    // chunk 0 and the staging walk re-emitted chunk 0's bits as value 1.
+                    //
+                    // **A bare key is staged from a prefix-restricted stream rather than from
+                    // the whole set**, which is what keeps the cost of a windowed read
+                    // proportional to the window instead of to the key. `key_stream_prefix_range`
+                    // restricts both the index cursor and the memtable iterator before the plan
+                    // is collected and leaves payloads lazy, so it is already positioned and
+                    // needs no seek. An expression has no such shortcut: its answer is
+                    // computed, so it is materialized here and sought ( `seek` gallops, so that
+                    // costs O( log delta ) ).
+                    let from = *lent;
+                    let schema = schema.clone();
+                    match windowed_source(snap, t, from) {
+                        Ok(inner) => {
+                            let masks =
+                                yesno_arrow::MaskStream::dense(inner, from, t.prefix_hi - 1);
+                            self.phase = ReadPhase::Masks {
+                                masks,
+                                schema,
+                                staged: Vec::new(),
+                                offsets: vec![0],
+                                emitted: 0,
+                            };
+                        }
+                        Err(st) => {
+                            tracing::warn!(error = %st, "Flight read evaluation failed");
+                            return self.fail(st);
+                        }
+                    }
+                }
+                ReadPhase::Masks {
+                    masks,
+                    schema,
+                    staged,
+                    offsets,
+                    emitted,
+                } => loop {
+                    if !spend(budget, 1) {
+                        return ReadStep::OutOfBudget;
+                    }
+                    match masks.next() {
+                        Some(Ok(m)) => {
+                            // The mask's own bytes, bit-packed little-endian in ordinal
+                            // order -- the layout a bitmap container already holds, which
+                            // is why this needs no conversion here and no decoder at the
+                            // far end.
+                            let bytes = m.mask.values();
+                            debug_assert_eq!(bytes.len(), yesno_core::BITMAP_BYTES);
+                            staged.extend_from_slice(bytes);
+                            offsets.push(staged.len() as i32);
+                            *emitted += 1;
+                            // `offsets` holds one more entry than there are values.
+                            if offsets.len() > BITVECTOR_CHUNKS_PER_BATCH {
+                                return ReadStep::Item(Ok(mask_batch(schema, staged, offsets)));
+                            }
+                        }
+                        Some(Err(e)) => return self.fail(engine_status(e)),
+                        None => {
+                            tracing::debug!(chunks = *emitted, "Flight read produced a bitvector");
+                            let last =
+                                (offsets.len() > 1).then(|| mask_batch(schema, staged, offsets));
+                            self.phase = ReadPhase::Done;
+                            return match last {
+                                Some(rb) => ReadStep::Item(Ok(rb)),
+                                None => ReadStep::Done,
+                            };
+                        }
+                    }
+                },
+                // **The dense arm, and it is a different walk rather than a
+                // different encoding of the same walk.** The ordinal path below
+                // visits every set bit; this one visits every *chunk* and ships the
+                // payload roaring already chose, so a dense chunk costs 8 KiB where
+                // its ordinals cost 512 KiB. `codec::encode` through
+                // `ContainerBatchBuilder` is the same function the page store and
+                // the `.roaring` writer use, so there is no second encoder here.
+                ReadPhase::Containers {
+                    src,
+                    builder,
+                    chunks,
+                    batches,
+                } => loop {
+                    if !spend(budget, 1) {
+                        return ReadStep::OutOfBudget;
+                    }
+                    match next_in_window(src, &self.t) {
+                        Err(st) => return self.fail(st),
+                        Ok(Some((prefix, c))) => {
+                            builder.push(self.t.key, prefix, &c);
+                            *chunks += 1;
+                            // Bounded by chunks rather than by rows: one row here is a
+                            // whole container, so `BATCH_ROWS` containers would be up to
+                            // 8 KiB each and a single batch could reach half a gigabyte.
+                            if builder.len() >= CONTAINER_BATCH_ROWS {
+                                match builder.finish() {
+                                    Ok(Some(rb)) => {
+                                        *batches += 1;
+                                        return ReadStep::Item(Ok(rb));
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => return self.fail(engine_status(e)),
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            let last = builder.finish();
+                            if let Ok(Some(_)) = last {
+                                *batches += 1;
+                            }
+                            tracing::debug!(
+                                chunks = *chunks,
+                                batches = *batches,
+                                "Flight read produced containers"
+                            );
+                            self.phase = ReadPhase::Done;
+                            return match last {
+                                Ok(Some(rb)) => ReadStep::Item(Ok(rb)),
+                                Ok(None) => ReadStep::Done,
+                                Err(e) => ReadStep::Item(Err(engine_status(e))),
+                            };
+                        }
+                    }
+                },
+                ReadPhase::Ordinals {
+                    src,
+                    schema,
+                    buf,
+                    ready,
+                    rows,
+                    batches,
+                } => loop {
+                    if let Some(rb) = ready.pop_front() {
+                        *batches += 1;
+                        return ReadStep::Item(Ok(rb));
+                    }
+                    if !spend(budget, 1) {
+                        return ReadStep::OutOfBudget;
+                    }
+                    match next_in_window(src, &self.t) {
+                        Err(st) => return self.fail(st),
+                        Ok(Some((prefix, c))) => {
+                            // The ordinals of one chunk, which is what the container
+                            // already holds: `chunk_base` supplies the high 48 bits and
+                            // the iterator the low 16.
+                            let base = yesno_core::chunk_base(prefix);
+                            for v in c.iter() {
+                                buf.push(base | v as u64);
+                                *rows += 1;
+                                if buf.len() == BATCH_ROWS {
+                                    let b = std::mem::replace(buf, Vec::with_capacity(BATCH_ROWS));
+                                    ready.push_back(ordinal_batch(schema, b));
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            let last = (!buf.is_empty())
+                                .then(|| ordinal_batch(schema, std::mem::take(buf)));
+                            if last.is_some() {
+                                *batches += 1;
+                            }
+                            tracing::debug!(
+                                rows = *rows,
+                                batches = *batches,
+                                "Flight read produced"
+                            );
+                            self.phase = ReadPhase::Done;
+                            return match last {
+                                Some(rb) => ReadStep::Item(Ok(rb)),
+                                None => ReadStep::Done,
+                            };
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    /// Opens the snapshot and picks the walk. Returns an item when the answer
+    /// is already complete: a failure, or one of the two non-set sorts.
+    fn open(
+        &mut self,
+        db: &Db,
+        leases: &LeaseMap,
+        leased: Option<yesno_core::Snapshot>,
+    ) -> Option<ReadStep> {
+        let t = &self.t;
+        // At **the ticket's** version, not at whatever is current.
+        //
+        // This is the field's entire purpose, and until 2026-08-29 nothing
+        // read it: `do_get` opened a fresh snapshot, so a client that called
+        // `get_flight_info` and then `do_get` across a write was handed a
+        // row count and then a different number of rows. Worse for the case
+        // the field exists for — a coordinator fanning one query across N
+        // endpoints — each endpoint answered from its own instant and the
+        // union was a set that never existed.
+        //
+        // Version `0` means "whatever is current" and is not a ticket this
+        // service mints; it is what a hand-built or truncated ticket
+        // carries, and honouring it as a version would refuse every such
+        // caller with `VersionReclaimed` the moment the database checkpoints.
+        let snap = match t.version {
+            0 => open_with_room(leases, || db.snapshot()),
+            // The lease first: it is the same snapshot `GetFlightInfo`
+            // answered from, so a checkpoint in between cannot refuse it.
+            // Falling back to `snapshot_at` is deliberate rather than
+            // an error — a ticket may outlive its lease, or be minted by
+            // another process, and refusing those would be a regression.
+            v => match leased {
+                Some(snap) => Ok(snap),
+                None => open_with_room(leases, || db.snapshot_at(v)),
+            },
+        };
+        // A snapshot evicted under `AbortOldestReader` fails here or in the
+        // walk, and either way it reaches the client as the read's last item.
+        let snap = match snap {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, "Flight read could not open its snapshot");
+                return Some(self.fail(engine_status(e)));
+            }
+        };
+        // When the ticket carries a filter it is the authority, not
+        // `t.key`. Falling back to the bare key here would return a
+        // **superset** — every row the client asked to exclude — and
+        // nothing downstream would notice.
+        // The two non-set sorts answer a whole result in one batch and
+        // return here; only a set streams. They are handled before the
+        // set path rather than inside it because a vector and a scalar
+        // have no ordinal stream to filter by prefix.
+        let whole = match &t.expr {
+            Some(AnyExpr::VecInt(v)) => Some(match expr::vec_int(v, &snap) {
+                Ok(values) => {
+                    let arr = UInt64Array::new(values.into(), None);
+                    Ok(RecordBatch::try_new(vec_int_schema(), vec![Arc::new(arr)])
+                        .expect("one column of the declared type"))
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "Flight vector evaluation failed");
+                    Err(engine_status(e))
+                }
+            }),
+            Some(AnyExpr::Big(b)) => Some(match expr::big(b, &snap) {
+                Ok(v) => Ok(big_batch(&[v])),
+                Err(e) => {
+                    tracing::warn!(error = %e, "Flight integer evaluation failed");
+                    Err(engine_status(e))
+                }
+            }),
+            Some(AnyExpr::VecBig(v)) => Some(match expr::vec_big(v, &snap) {
+                Ok(values) => Ok(big_batch(&values)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "Flight vector evaluation failed");
+                    Err(engine_status(e))
+                }
+            }),
+            _ => None,
+        };
+        if let Some(item) = whole {
+            self.phase = ReadPhase::Done;
+            return Some(ReadStep::Item(item));
+        }
+        // **A wholly materialized bitvector over the ticket's window.**
+        // Every chunk in `[ prefix_lo, prefix_hi )` including the ones the
+        // set does not touch, so the consumer gets one contiguous bit per
+        // ordinal position and needs no decoder at all.
+        //
+        // **Before the load below, and that placement is the point.** This arm
+        // answers a *window*, and for a bare key it can answer one without
+        // materializing the key at all -- the borrow lends the window's bytes and
+        // the staging fallback reads a prefix-restricted stream. Loading first made
+        // a 64-chunk read of a 1024-chunk key cost 0.89 ms against 0.56 ms for the
+        // same bytes from a key that held only them, a 0.33 ms penalty for data the
+        // client did not ask for and the server then dropped unused ( measured
+        // 2026-10-02, with the gap first identified against Redis `GETRANGE` by a
+        // neighbouring session ). An invalid window is now also refused before any
+        // read, rather than after an 8 MiB one.
+        if t.wire == SetWire::Bitvector {
+            let span = t.prefix_hi.saturating_sub(t.prefix_lo);
+            // Refused rather than clipped: a narrower answer than was asked
+            // for is indistinguishable to the caller from a sparser set.
+            if span == 0 || span > BITVECTOR_MAX_CHUNKS {
+                return Some(self.fail(Status::invalid_argument(format!(
+                    "a materialized bitvector spans its prefix window, and this \
+                     ticket names {span} chunks against a limit of \
+                     {BITVECTOR_MAX_CHUNKS}; narrow prefix_lo..prefix_hi"
+                ))));
+            }
+            let schema = yesno_arrow::bitvector_schema(
+                yesno_core::chunk_base(t.prefix_lo),
+                yesno_core::CHUNK_CARD,
+            );
+            self.phase = ReadPhase::Lend {
+                schema,
+                lent: t.prefix_lo,
+            };
+            self.snap = Some(snap);
+            return None;
+        }
+        // **One windowed chunk source for the two remaining arms.** A bare key reads
+        // a prefix-restricted stream, so a narrow window of a large key costs the
+        // window and not the key: `key_stream_prefix_range` restricts both the index
+        // cursor and the memtable iterator before the plan is collected, and leaves
+        // payloads lazy. An expression has no such shortcut -- its answer is
+        // computed -- so it is materialized and sought, exactly as the bitvector arm
+        // above does.
+        //
+        // Both arms used to load the whole key and discard the out-of-window part
+        // with a `continue`. On the bitvector path that cost a 64-chunk read of a
+        // 1024-chunk key 0.52-0.65 ms against 0.25-0.35 ms for the same bytes from a
+        // key holding only them, and scoping the read removed the penalty entirely
+        // ( measured 2026-10-02 ).
+        //
+        // **An unmodified ticket is unaffected, which is what makes this safe for the
+        // default wire.** `Ticket::whole_key` spans `0..2^48`, so a restricted stream
+        // over it covers everything and the walk is the one it always was. Only a
+        // client that narrowed the window itself reads less -- and such a client has
+        // departed from the endpoint `get_flight_info` advertised, so the
+        // `total_records` minted for that endpoint was never a promise about it.
+        let src = match windowed_source(&snap, t, t.prefix_lo) {
+            Ok(s) => s,
+            Err(st) => {
+                tracing::warn!(error = %st, "Flight read evaluation failed");
+                return Some(self.fail(st));
+            }
+        };
+        self.phase = if t.wire == SetWire::Containers {
+            ReadPhase::Containers {
+                src,
+                builder: yesno_arrow::ContainerBatchBuilder::new(),
+                chunks: 0,
+                batches: 0,
+            }
+        } else {
+            ReadPhase::Ordinals {
+                src,
+                schema: ordinals_schema(),
+                buf: Vec::with_capacity(BATCH_ROWS),
+                ready: std::collections::VecDeque::new(),
+                rows: 0,
+                batches: 0,
+            }
+        };
+        self.snap = Some(snap);
+        None
+    }
+}
+
 #[cfg(feature = "server")]
 #[tonic::async_trait]
 impl FlightService for YesnoFlightService {
@@ -1891,418 +2581,79 @@ impl FlightService for YesnoFlightService {
         }
         let db = self.db.clone();
         let leases = Arc::clone(&self.leases);
-        // Resolved here, not inside the worker: the closure is `move` and
-        // owns `db` alone, and the lease map belongs to the service.
+        // Resolved here, not inside the read: the read owns `db` alone, and
+        // the lease map belongs to the service.
         let leased = self.leased(t.version);
         tracing::Span::current().record("query.version", t.version);
         tracing::Span::current().record("query.expression", t.expr.is_some());
 
-        // Taken before the ticket moves into the worker, and from the same
+        // Taken before the ticket moves into the read, and from the same
         // function `get_flight_info` advertised with. The encoder below states
         // the schema a third time, and a mismatch there is what a client sees
         // as a corrupt stream rather than an error.
         let stream_schema = schema_for(&t);
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<RecordBatch, Status>>(4);
         let worker_span = tracing::debug_span!(
             "yesno.flight.do_get.read",
             query.version = t.version,
             query.expression = t.expr.is_some(),
         );
-        // `spawn_blocking`: reading may fault the mmap, and parking a reactor
-        // thread on a major fault is how an async server stalls invisibly.
-        tokio::task::spawn_blocking(move || {
-            worker_span.in_scope(move || {
-                // At **the ticket's** version, not at whatever is current.
-                //
-                // This is the field's entire purpose, and until 2026-08-29 nothing
-                // read it: `do_get` opened a fresh snapshot, so a client that called
-                // `get_flight_info` and then `do_get` across a write was handed a
-                // row count and then a different number of rows. Worse for the case
-                // the field exists for — a coordinator fanning one query across N
-                // endpoints — each endpoint answered from its own instant and the
-                // union was a set that never existed.
-                //
-                // Version `0` means "whatever is current" and is not a ticket this
-                // service mints; it is what a hand-built or truncated ticket
-                // carries, and honouring it as a version would refuse every such
-                // caller with `VersionReclaimed` the moment the database checkpoints.
-                let snap = match t.version {
-                    0 => open_with_room(&leases, || db.snapshot()),
-                    // The lease first: it is the same snapshot `GetFlightInfo`
-                    // answered from, so a checkpoint in between cannot refuse it.
-                    // Falling back to `snapshot_at` is deliberate rather than
-                    // an error — a ticket may outlive its lease, or be minted by
-                    // another process, and refusing those would be a regression.
-                    v => match leased {
-                        Some(snap) => Ok(snap),
-                        None => open_with_room(&leases, || db.snapshot_at(v)),
-                    },
-                };
-                let snap = match snap {
-                    Ok(s) => s,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "Flight read could not open its snapshot");
-                        let _ = tx.blocking_send(Err(engine_status(e)));
-                        return;
-                    }
-                };
-                // Same shape as the `snapshot()` match above: this closure returns
-                // `()`, so a failed read is reported on the channel rather than
-                // propagated. A snapshot evicted under `AbortOldestReader` lands
-                // here.
-                // When the ticket carries a filter it is the authority, not
-                // `t.key`. Falling back to the bare key here would return a
-                // **superset** — every row the client asked to exclude — and
-                // nothing downstream would notice.
-                // The two non-set sorts answer a whole result in one batch and
-                // return here; only a set streams. They are handled before the
-                // set path rather than inside it because a vector and a scalar
-                // have no ordinal stream to filter by prefix.
-                match &t.expr {
-                    Some(AnyExpr::VecInt(v)) => {
-                        match expr::vec_int(v, &snap) {
-                            Ok(values) => {
-                                let arr = UInt64Array::new(values.into(), None);
-                                let rb =
-                                    RecordBatch::try_new(vec_int_schema(), vec![Arc::new(arr)])
-                                        .expect("one column of the declared type");
-                                let _ = tx.blocking_send(Ok(rb));
-                            }
-                            Err(e) => {
-                                tracing::warn!(error = %e, "Flight vector evaluation failed");
-                                let _ = tx.blocking_send(Err(engine_status(e)));
-                            }
-                        }
-                        return;
-                    }
-                    Some(AnyExpr::Big(b)) => {
-                        match expr::big(b, &snap).map(|v| vec![v]) {
-                            Ok(values) => {
-                                let _ = tx.blocking_send(Ok(big_batch(&values)));
-                            }
-                            Err(e) => {
-                                tracing::warn!(error = %e, "Flight integer evaluation failed");
-                                let _ = tx.blocking_send(Err(engine_status(e)));
-                            }
-                        }
-                        return;
-                    }
-                    Some(AnyExpr::VecBig(v)) => {
-                        match expr::vec_big(v, &snap) {
-                            Ok(values) => {
-                                let _ = tx.blocking_send(Ok(big_batch(&values)));
-                            }
-                            Err(e) => {
-                                tracing::warn!(error = %e, "Flight vector evaluation failed");
-                                let _ = tx.blocking_send(Err(engine_status(e)));
-                            }
-                        }
-                        return;
-                    }
-                    _ => {}
-                }
-                // **A wholly materialized bitvector over the ticket's window.**
-                // Every chunk in `[ prefix_lo, prefix_hi )` including the ones the
-                // set does not touch, so the consumer gets one contiguous bit per
-                // ordinal position and needs no decoder at all.
-                //
-                // **Before the load below, and that placement is the point.** This arm
-                // answers a *window*, and for a bare key it can answer one without
-                // materializing the key at all -- the borrow lends the window's bytes and
-                // the staging fallback reads a prefix-restricted stream. Loading first made
-                // a 64-chunk read of a 1024-chunk key cost 0.89 ms against 0.56 ms for the
-                // same bytes from a key that held only them, a 0.33 ms penalty for data the
-                // client did not ask for and the server then dropped unused ( measured
-                // 2026-10-02, with the gap first identified against Redis `GETRANGE` by a
-                // neighbouring session ). An invalid window is now also refused before any
-                // read, rather than after an 8 MiB one.
-                if t.wire == SetWire::Bitvector {
-                    let span = t.prefix_hi.saturating_sub(t.prefix_lo);
-                    // Refused rather than clipped: a narrower answer than was asked
-                    // for is indistinguishable to the caller from a sparser set.
-                    if span == 0 || span > BITVECTOR_MAX_CHUNKS {
-                        let _ = tx.blocking_send(Err(Status::invalid_argument(format!(
-                            "a materialized bitvector spans its prefix window, and this \
-                             ticket names {span} chunks against a limit of \
-                             {BITVECTOR_MAX_CHUNKS}; narrow prefix_lo..prefix_hi"
-                        ))));
-                        return;
-                    }
-                    let schema = yesno_arrow::bitvector_schema(
-                        yesno_core::chunk_base(t.prefix_lo),
-                        yesno_core::CHUNK_CARD,
-                    );
-                    // **The borrowed path first.** A window whose chunks are contiguous on
-                    // disk is lent as one buffer, so the batch is built without copying a
-                    // byte of payload -- measured 9x on that step. Anything the store will
-                    // not vouch for ( a gap, a memtable override, a non-bitmap chunk ) comes
-                    // back `None` and falls through to the staging walk below, which is
-                    // correct for every window.
-                    //
-                    // **Only for a bare-key ticket.** `dense_span` lends what the *key* holds
-                    // on disk, and an expression's answer is computed -- so lending here for
-                    // a filtered ticket returns the unfiltered key, which is a wrong answer
-                    // and a superset. This file already warned about the shape eighty lines
-                    // above: "when the ticket carries a filter it is the authority, not
-                    // `t.key`", and the borrow loop was added ignoring it. Found by a review
-                    // from a neighbouring session, not by a test: every bitvector test was a
-                    // bare-key one, so the whole borrow path was exercised only where
-                    // `t.key` happened to be the right answer.
-                    let mut lent = t.prefix_lo;
-                    while t.expr.is_none() && lent < t.prefix_hi {
-                        let end = (lent + BITVECTOR_CHUNKS_PER_BATCH as u64).min(t.prefix_hi);
-                        // The store says how far it could go, which is not always `end`: a
-                        // slab body holds 254 chunks, so a fixed window straddles a boundary
-                        // roughly every fourth time and comes back short. Advancing by what
-                        // was covered keeps every later slab borrowable, where treating a
-                        // short answer as a refusal gathered all of them.
-                        let Some((buf, covered)) =
-                            yesno_core::unstable_arrow::dense_span(&snap, t.key, lent, end)
-                        else {
-                            break;
-                        };
-                        let n = (covered - lent) as usize;
-                        let offsets: Vec<i32> = (0..=n)
-                            .map(|i| (i * yesno_core::BITMAP_BYTES) as i32)
-                            .collect();
-                        let values = arrow_array::BinaryArray::new(
-                            yesno_arrow::arrow_buffer::OffsetBuffer::new(
-                                yesno_arrow::arrow_buffer::ScalarBuffer::from(offsets),
-                            ),
-                            buf,
-                            None,
-                        );
-                        let rb = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)])
-                            .expect("one binary column of the declared type");
-                        if tx.blocking_send(Ok(rb)).is_err() {
-                            tracing::debug!(lent, "Flight bitvector receiver closed early");
-                            return;
-                        }
-                        lent = covered;
-                    }
-                    if lent >= t.prefix_hi {
-                        tracing::debug!(
-                            chunks = t.prefix_hi - t.prefix_lo,
-                            "Flight read lent a bitvector without copying"
-                        );
-                        return;
-                    }
+        let mut read = ReadBatches::new(t, db, leases, leased);
 
-                    // `dense` takes an **inclusive** upper bound where the ticket's window is
-                    // half-open, hence the `- 1`. Resumed from where the borrow stopped,
-                    // because restarting at `prefix_lo` would resend chunks already lent and
-                    // a consumer counts values from the stream's start.
-                    //
-                    // **The inner stream has to be positioned, not only the mask's lower
-                    // bound.** `MaskStream::dense` decides which prefixes it *emits*; it pulls
-                    // the stream from wherever that stream happens to be. A resumed bound over
-                    // an unpositioned stream shifted every value by the number of chunks
-                    // already lent, which the differential test caught: its chunk 3 holds a
-                    // contiguous range and is therefore a *run*, so the borrow stopped after
-                    // chunk 0 and the staging walk re-emitted chunk 0's bits as value 1.
-                    //
-                    // **A bare key is staged from a prefix-restricted stream rather than from
-                    // the whole set**, which is what keeps the cost of a windowed read
-                    // proportional to the window instead of to the key. `key_stream_prefix_range`
-                    // restricts both the index cursor and the memtable iterator before the plan
-                    // is collected and leaves payloads lazy, so it is already positioned and
-                    // needs no seek. An expression has no such shortcut: its answer is
-                    // computed, so it is materialized here and sought ( `seek` gallops, so that
-                    // costs O( log delta ) ).
-                    let inner = match windowed_source(&snap, &t, lent) {
-                        Ok(s) => s,
-                        Err(st) => {
-                            tracing::warn!(error = %st, "Flight read evaluation failed");
-                            let _ = tx.blocking_send(Err(st));
-                            return;
-                        }
-                    };
-                    let masks = yesno_arrow::MaskStream::dense(inner, lent, t.prefix_hi - 1);
-                    let mut emitted = 0u64;
-                    let mut staged: Vec<u8> = Vec::new();
-                    let mut offsets: Vec<i32> = vec![0];
-                    let flush = |staged: &mut Vec<u8>, offsets: &mut Vec<i32>| -> bool {
-                        if offsets.len() == 1 {
-                            return true;
-                        }
-                        let values = arrow_array::BinaryArray::new(
-                            yesno_arrow::arrow_buffer::OffsetBuffer::new(
-                                yesno_arrow::arrow_buffer::ScalarBuffer::from(std::mem::replace(
-                                    offsets,
-                                    vec![0],
-                                )),
-                            ),
-                            std::mem::take(staged).into(),
-                            None,
-                        );
-                        let rb = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)])
-                            .expect("one binary column of the declared type");
-                        tx.blocking_send(Ok(rb)).is_ok()
-                    };
-                    for m in masks {
-                        let m = match m {
-                            Ok(m) => m,
-                            Err(e) => {
-                                let _ = tx.blocking_send(Err(engine_status(e)));
-                                return;
-                            }
-                        };
-                        // The mask's own bytes, bit-packed little-endian in ordinal order --
-                        // the layout a bitmap container already holds, which is why this
-                        // needs no conversion here and no decoder at the far end.
-                        let bytes = m.mask.values();
-                        debug_assert_eq!(bytes.len(), yesno_core::BITMAP_BYTES);
-                        staged.extend_from_slice(bytes);
-                        offsets.push(staged.len() as i32);
-                        emitted += 1;
-                        // `offsets` holds one more entry than there are values.
-                        if offsets.len() > BITVECTOR_CHUNKS_PER_BATCH
-                            && !flush(&mut staged, &mut offsets)
-                        {
-                            tracing::debug!(emitted, "Flight bitvector receiver closed early");
-                            return;
-                        }
-                    }
-                    if !flush(&mut staged, &mut offsets) {
-                        tracing::debug!(emitted, "Flight bitvector receiver closed early");
-                        return;
-                    }
-                    tracing::debug!(chunks = emitted, "Flight read produced a bitvector");
-                    return;
-                }
-                // **One windowed chunk source for the two remaining arms.** A bare key reads
-                // a prefix-restricted stream, so a narrow window of a large key costs the
-                // window and not the key: `key_stream_prefix_range` restricts both the index
-                // cursor and the memtable iterator before the plan is collected, and leaves
-                // payloads lazy. An expression has no such shortcut -- its answer is
-                // computed -- so it is materialized and sought, exactly as the bitvector arm
-                // above does.
-                //
-                // Both arms used to load the whole key and discard the out-of-window part
-                // with a `continue`. On the bitvector path that cost a 64-chunk read of a
-                // 1024-chunk key 0.52-0.65 ms against 0.25-0.35 ms for the same bytes from a
-                // key holding only them, and scoping the read removed the penalty entirely
-                // ( measured 2026-10-02 ).
-                //
-                // **An unmodified ticket is unaffected, which is what makes this safe for the
-                // default wire.** `Ticket::whole_key` spans `0..2^48`, so a restricted stream
-                // over it covers everything and the walk is the one it always was. Only a
-                // client that narrowed the window itself reads less -- and such a client has
-                // departed from the endpoint `get_flight_info` advertised, so the
-                // `total_records` minted for that endpoint was never a promise about it.
-                let mut src = match windowed_source(&snap, &t, t.prefix_lo) {
-                    Ok(s) => s,
-                    Err(st) => {
-                        tracing::warn!(error = %st, "Flight read evaluation failed");
-                        let _ = tx.blocking_send(Err(st));
-                        return;
-                    }
-                };
-                // Positioned at or past `prefix_lo` by construction -- the restricted stream
-                // starts there and the materialized one was sought -- so only the upper bound
-                // needs enforcing here. The expression arm's stream is not bounded above at
-                // all, which is why this is a `break` rather than an invariant.
-                macro_rules! next_chunk {
-                    () => {
-                        match yesno_core::stream::ChunkStream::next_chunk(&mut src) {
-                            Ok(Some((prefix, _))) if prefix >= t.prefix_hi => None,
-                            Ok(v) => v,
-                            Err(e) => {
-                                tracing::warn!(error = %e, "Flight read evaluation failed");
-                                let _ = tx.blocking_send(Err(engine_status(e)));
-                                return;
-                            }
-                        }
-                    };
-                }
-                // **The dense arm, and it is a different walk rather than a
-                // different encoding of the same walk.** The ordinal path below
-                // visits every set bit; this one visits every *chunk* and ships the
-                // payload roaring already chose, so a dense chunk costs 8 KiB where
-                // its ordinals cost 512 KiB. `codec::encode` through
-                // `ContainerBatchBuilder` is the same function the page store and
-                // the `.roaring` writer use, so there is no second encoder here.
-                if t.wire == SetWire::Containers {
-                    let mut b = yesno_arrow::ContainerBatchBuilder::new();
-                    let mut chunks = 0u64;
-                    let mut batches = 0u64;
-                    while let Some((prefix, c)) = next_chunk!() {
-                        b.push(t.key, prefix, &c);
-                        chunks += 1;
-                        // Bounded by chunks rather than by rows: one row here is a
-                        // whole container, so `BATCH_ROWS` containers would be up to
-                        // 8 KiB each and a single batch could reach half a gigabyte.
-                        if b.len() >= CONTAINER_BATCH_ROWS {
-                            match b.finish() {
-                                Ok(Some(rb)) => {
-                                    if tx.blocking_send(Ok(rb)).is_err() {
-                                        tracing::debug!(chunks, batches, "receiver closed early");
+        // **The first part on this worker, the rest on the blocking pool.** A
+        // bare-key read steps here until it finishes, produces its first batch,
+        // or spends `INLINE_READ_CHUNKS`; most answers end inside that, and then
+        // the read never changes threads. Anything left, and every expression
+        // read, continues on `spawn_blocking`, because reading may fault the
+        // mmap and a reactor thread parked on a major fault stalls invisibly.
+        // See `INLINE_READ_CHUNKS` for the measurement and the bound.
+        let mut head: Vec<ReadItem> = Vec::new();
+        let mut budget = Some(if read.starts_inline() {
+            INLINE_READ_CHUNKS
+        } else {
+            0
+        });
+        let finished = worker_span.in_scope(|| match read.step(&mut budget) {
+            ReadStep::Item(item) => {
+                head.push(item);
+                read.is_done()
+            }
+            ReadStep::Done => true,
+            ReadStep::OutOfBudget => false,
+        });
+        let rest: BoxStream<'static, ReadItem> = if finished {
+            futures::stream::empty().boxed()
+        } else {
+            let (tx, rx) = tokio::sync::mpsc::channel::<ReadItem>(4);
+            tokio::task::spawn_blocking(move || {
+                worker_span.in_scope(move || {
+                    // A panic here used to drop the sender, and the stream then
+                    // ended as if the answer were complete: fewer rows under an
+                    // OK status. It is caught and reported as a fault instead.
+                    let walked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut unlimited = None;
+                        loop {
+                            match read.step(&mut unlimited) {
+                                ReadStep::Item(item) => {
+                                    if tx.blocking_send(item).is_err() {
+                                        tracing::debug!("Flight read receiver closed early");
                                         return;
                                     }
-                                    batches += 1;
                                 }
-                                Ok(None) => {}
-                                Err(e) => {
-                                    let _ = tx.blocking_send(Err(engine_status(e)));
-                                    return;
-                                }
+                                ReadStep::Done => return,
+                                ReadStep::OutOfBudget => unreachable!("the budget is unlimited"),
                             }
                         }
+                    }));
+                    if walked.is_err() {
+                        let _ = tx.blocking_send(Err(fault(
+                            "the read panicked before its answer was complete",
+                        )));
                     }
-                    match b.finish() {
-                        Ok(Some(rb)) => {
-                            if tx.blocking_send(Ok(rb)).is_ok() {
-                                batches += 1;
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            let _ = tx.blocking_send(Err(engine_status(e)));
-                            return;
-                        }
-                    }
-                    tracing::debug!(chunks, batches, "Flight read produced containers");
-                    return;
-                }
-                let schema = ordinals_schema();
-                let mut buf: Vec<u64> = Vec::with_capacity(BATCH_ROWS);
-                let mut rows = 0u64;
-                let mut batches = 0u64;
-                while let Some((prefix, c)) = next_chunk!() {
-                    // The ordinals of one chunk, which is what the container already holds:
-                    // `chunk_base` supplies the high 48 bits and the iterator the low 16.
-                    let base = yesno_core::chunk_base(prefix);
-                    for v in c.iter() {
-                        buf.push(base | v as u64);
-                        rows += 1;
-                        if buf.len() == BATCH_ROWS {
-                            let b = std::mem::replace(&mut buf, Vec::with_capacity(BATCH_ROWS));
-                            // `UInt64Array::new(.., None)` and not `from(vec)`: the
-                            // latter builds a validity buffer this schema forbids.
-                            let arr = UInt64Array::new(b.into(), None);
-                            let rb =
-                                RecordBatch::try_new(schema.clone(), vec![Arc::new(arr)]).unwrap();
-                            if tx.blocking_send(Ok(rb)).is_err() {
-                                tracing::debug!(rows, batches, "receiver closed early");
-                                return;
-                            }
-                            batches += 1;
-                        }
-                    }
-                }
-                if !buf.is_empty() {
-                    let arr = UInt64Array::new(buf.into(), None);
-                    let rb = RecordBatch::try_new(schema, vec![Arc::new(arr)]).unwrap();
-                    if tx.blocking_send(Ok(rb)).is_err() {
-                        tracing::debug!(rows, batches, "Flight read receiver closed early");
-                        return;
-                    }
-                    batches += 1;
-                }
-                tracing::debug!(rows, batches, "Flight read produced");
-            })
-        });
+                })
+            });
+            tokio_stream::wrappers::ReceiverStream::new(rx).boxed()
+        };
 
         // `FlightError::Tonic` in and back out again, so the status a read
         // failed with is the status the client sees.
@@ -2316,7 +2667,8 @@ impl FlightService for YesnoFlightService {
         // are things it can act on: ask for a new ticket, retry at a newer
         // snapshot. Found while asserting on the codes rather than on the
         // messages, which is the only way this shows up.
-        let batches = tokio_stream::wrappers::ReceiverStream::new(rx)
+        let batches = futures::stream::iter(head)
+            .chain(rest)
             .map_err(|e| arrow_flight::error::FlightError::Tonic(Box::new(e)));
         let stream = FlightDataEncoderBuilder::new()
             .with_schema(stream_schema)
@@ -2903,6 +3255,133 @@ impl FlightService for YesnoFlightService {
 #[cfg(all(test, feature = "server"))]
 mod tests {
     use super::*;
+
+    /// What a read produced, comparable: `Status` has no `PartialEq`.
+    fn comparable(items: Vec<ReadItem>) -> Vec<Result<RecordBatch, (tonic::Code, String)>> {
+        items
+            .into_iter()
+            .map(|i| i.map_err(|s| (s.code(), s.message().to_string())))
+            .collect()
+    }
+
+    /// Steps `read` until it is done, with `first` as the budget of the
+    /// opening stretch and no budget after it -- the shape `do_get` drives:
+    /// a bounded start on the worker, the rest on the blocking pool.
+    fn walk(mut read: ReadBatches, first: Option<usize>) -> Vec<ReadItem> {
+        let mut out = Vec::new();
+        let mut budget = first;
+        loop {
+            match read.step(&mut budget) {
+                ReadStep::Item(i) => out.push(i),
+                ReadStep::Done => return out,
+                ReadStep::OutOfBudget => budget = None,
+            }
+        }
+    }
+
+    /// **A read cut anywhere answers exactly what an uncut read answers**,
+    /// batch for batch.
+    ///
+    /// `do_get` runs a read's first stretch on the async worker and moves the
+    /// same `ReadBatches`, mid-walk, to the blocking pool when the stretch's
+    /// budget runs out. That move is only correct if no state is lost or
+    /// consumed at the cut, so this cuts every read at every budget from zero
+    /// to past its end and compares against one unlimited walk -- over each
+    /// wire, a lent and a staged bitvector window, a mask walk cut part way,
+    /// ordinal batches cut from inside one chunk, and an expression.
+    #[test]
+    fn a_read_cut_at_any_budget_answers_what_an_uncut_read_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            Db::open_with(
+                dir.path(),
+                yesno_core::DbOptions {
+                    shards: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let chunk = |p: u64| p << 16;
+        let mut ords: Vec<u64> = Vec::new();
+        // Chunks 0..10: bitmaps on disk, which the bitvector arm can lend.
+        for p in 0..10 {
+            ords.extend((0..65_536u64).step_by(2).map(|i| chunk(p) | i));
+        }
+        // Chunks 10..30: a few ordinals each, so arrays.
+        for p in 10..30 {
+            ords.extend([chunk(p) | 1, chunk(p) | 700, chunk(p) | 40_000]);
+        }
+        // Chunk 31: a run.
+        ords.extend((0..65_536u64).map(|i| chunk(31) | i));
+        db.insert_many(7, &ords).unwrap();
+        db.insert_many(8, &(0..40).map(|p| chunk(p) | 5).collect::<Vec<_>>())
+            .unwrap();
+        db.checkpoint().unwrap();
+        // Memtable overrides, which stop a lend part way through a window.
+        db.insert_many(7, &[chunk(5) | 1, chunk(20) | 2]).unwrap();
+        let version = db.snapshot().unwrap().version();
+
+        let key = Ticket::whole_key(version, 7);
+        let window = |lo: u64, hi: u64| Ticket {
+            prefix_lo: lo,
+            prefix_hi: hi,
+            ..key.clone().with_wire(SetWire::Bitvector)
+        };
+        let filtered = Ticket::with_expr(
+            version,
+            7,
+            AnyExpr::Set(SetExpr::And(vec![SetExpr::Key(7), SetExpr::Key(8)])),
+        );
+        let tickets = [
+            ("ordinals", key.clone()),
+            ("containers", key.clone().with_wire(SetWire::Containers)),
+            ("bitvector lent then staged", window(0, 12)),
+            ("bitvector lent whole", window(0, 4)),
+            ("bitvector staged", window(9, 40)),
+            ("bitvector refused", window(0, 0)),
+            ("expression ordinals", filtered.clone()),
+            (
+                "expression bitvector",
+                Ticket {
+                    prefix_lo: 0,
+                    prefix_hi: 40,
+                    ..filtered.with_wire(SetWire::Bitvector)
+                },
+            ),
+        ];
+        let leases: LeaseMap = Default::default();
+        let read = |t: &Ticket| ReadBatches::new(t.clone(), db.clone(), leases.clone(), None);
+        for (what, t) in &tickets {
+            let whole = comparable(walk(read(t), None));
+            assert!(!whole.is_empty(), "{what}: the uncut read produced nothing");
+            for b in 0..=80 {
+                let cut = comparable(walk(read(t), Some(b)));
+                assert_eq!(cut, whole, "{what}: cut after a budget of {b} chunks");
+            }
+        }
+
+        // And the uncut answer is the right one, so the comparison above is
+        // against something.
+        let got: Vec<u64> = walk(read(&key), None)
+            .into_iter()
+            .flat_map(|i| {
+                let b = i.unwrap();
+                let col = b
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .unwrap()
+                    .clone();
+                col.values().to_vec()
+            })
+            .collect();
+        let mut want = ords.clone();
+        want.extend([chunk(5) | 1, chunk(20) | 2]);
+        want.sort_unstable();
+        want.dedup();
+        assert_eq!(got, want);
+    }
 
     /// Overload is `resource_exhausted`, the code this service already uses for
     /// its own caps, so a client can back off without reading the message. Both

@@ -67,7 +67,7 @@ Verdict tests are not enough. The row oracle evaluates a small table independent
 
 The leader reads shard WAL files rather than borrowing a live `Db`, so shipping does not perturb the writer. The follower validates batches with the core tracker before writing frames and opens its local `Db` to replay through normal crash recovery.
 
-Flight tickets include snapshot version, key, prefix bounds, and expression hash. `FlightInfo.total_records` is exact because cardinality is available from index metadata. `do_get` uses `spawn_blocking` and a bounded channel because mmap faults must not park async reactor threads.
+Flight tickets include snapshot version, key, prefix bounds, and expression hash. `FlightInfo.total_records` is exact because cardinality is available from index metadata. `do_get` starts a bare-key read on the async worker for at most `INLINE_READ_CHUNKS` ( 16 ) chunks and moves whatever is left, and every expression read, to `spawn_blocking` and a bounded channel, because mmap faults must not park async reactor threads for more than a small read's worth. Until 2026-12-03 every read took the hop, which cost a small read about four thread switches and twice the server CPU of an inline read ( JOURNAL *Where a small DoGet's 0.3 ms goes* ). The read is a step-wise state machine ( `ReadBatches` ) so it can change threads between batches.
 
 Versioned tickets are honored by `snapshot_at`; preparing a ticket and fetching it after a write still reads the ticket minted version. `QueryRequest` adds strict caller-selected version preparation without changing the legacy current-version descriptor.
 

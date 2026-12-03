@@ -1,7 +1,8 @@
 //! The write path must not park a reactor thread.
 //!
 //! `yesno-flight`'s module header states the rule for reads — a yesno read can
-//! take a major page fault on the mmap, so every read goes through
+//! take a major page fault on the mmap, so a read runs on the reactor only for
+//! a small bounded start ( `INLINE_READ_CHUNKS` ) and otherwise goes through
 //! `spawn_blocking` onto a bounded channel. The **write** path was doing exactly
 //! what that rule forbids, and worse: `WriteBatch::commit` appends to the WAL
 //! and fsyncs, and may synchronously trigger a whole checkpoint — serializing

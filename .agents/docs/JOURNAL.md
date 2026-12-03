@@ -7588,3 +7588,142 @@ what costs CPU is the number of sleeps.
   own `cfg`. `cargo check -p yesno-flight --no-default-features` reproduces
   the Bazel configuration locally; run it after touching `cfg`-gated items in
   that crate.
+
+## 2026-12-03 -- Where a small DoGet's 0.3 ms goes: the blocking-pool hop
+
+Picked up `flight-per-call-overhead-is-about-0.3-ms`. Measured, not fixed:
+the fix changes a recorded policy, so it waits for a decision.
+
+- **Reproduced.** The ultrafastreservation `rtt` probe's `yn_read` (a
+  `FetchTicket` of a two-element key) at c=1 against a local `yesnod`
+  measured 0.28 ms p50, which matches the external 0.3 ms.
+- **The construction:**
+  - A scratch Go program, `.agents-workspace/tmp/percall/`, times four calls at c=1:
+    - a Go-to-Go gRPC unary call as the floor;
+    - Flight `ListActions` against `yesnod`;
+    - a raw `DoGet` drained with `Recv`, with no Arrow decode;
+    - the client's `FetchTicket`.
+  - `cpu.sh` and `perthread.sh` read `yesnod`'s utime, stime and voluntary
+    switches from `/proc`, per call and per thread.
+  - `yesnod` runs with frame pointers and mimalloc on cores 5-8, the client
+    on cores 15-19.
+- **The split (p50):**
+  - Go-to-Go gRPC: 31 us.
+  - `ListActions`: 43-47 us, with about 1.3 voluntary switches per call.
+  - Raw `DoGet`: 50-270 us, with about 4.0 switches per call.
+  - `FetchTicket`: about 25 us above the raw `DoGet`.
+
+  So the client and its Arrow decode are not the cost; the server's `DoGet`
+  path is.
+- **The DoGet latency is bimodal.** Its p50 moved between about 50 us and
+  270 us from run to run, and its p90 was 200-450 us. This host's deepest
+  idle state (LPI-3) takes 433 us to exit, and each thread handoff to an idle
+  core can pay part of that. That is a likely reading of the slow mode, not a
+  demonstrated one. An attempt to pin the cores awake with SCHED_IDLE
+  spinners was confounded: wakeups across cgroups then waited for a slice,
+  and `DoGet` rose to 2-3 ms.
+- **The cost is the `spawn_blocking` hop.** All four tokio threads each took
+  about one switch per call: the read bounces from the worker that received
+  the request to the blocking pool, and back to whichever worker tokio wakes.
+  Throwaway variants of `do_get`, compared with the committed code under
+  alternating runs:
+
+  ```text
+  c=1, raw DoGet          p50     p90     server CPU/call   switches/call
+    spawn_blocking (HEAD) 48-50   95-240  53-70 us          4.0-4.2
+    one-batch handoff     57      183-202 51-56 us          4.1
+    block_in_place        44-45   48-67   30-35 us          2.3-3.5
+    inline on the worker  42-43   47-48   25-26 us          1.2-1.3
+
+  rtt yn_read, 40 000 ops per level, two runs each
+                          server CPU/op   c=16 ops/s     c=64 ops/s      c=64 p99
+    spawn_blocking (HEAD) 27 us           56-66k         69-91k          3.5-4.1 ms
+    block_in_place        35-46 us        58-59k         50-67k          9.2-14.4 ms
+    inline on the worker  17-19 us        42-61k         75-109k         2.6-4.8 ms
+  ```
+
+- **What each variant was:**
+  - **One-batch handoff:** a sink that holds the first batch and sends a
+    one-batch answer whole through a oneshot, so the response task wakes
+    once. It changed nothing; the switches are tokio's cross-thread
+    scheduling, not the channel's close.
+  - **`block_in_place`:** wins at c=1 and loses under load. It hands the
+    worker's core to another thread on every call.
+  - **Inline:** wins everywhere, with 35% less server CPU per read under load
+    and c=1 latency at the `ListActions` floor. But it puts the read on a
+    reactor thread, which the policy recorded in `do_get` and in LTM
+    `database-apis-and-satellite-crates.md` forbids, because a major fault on
+    the mmap would park the reactor.
+- **Not done, and why.** Changing that policy is a design decision. A form
+  that keeps most of the policy:
+  - **The refactor:** turn the read closure into an iterator of batches.
+  - **Inline part:** run the first batch on the worker; most answers end
+    there.
+  - **Blocking part:** hand a longer answer's iterator to `spawn_blocking`.
+
+  Large scans, which touch most pages, then stay off the reactor, and
+  small reads skip the hop. The same hop is in `get_flight_info` and in
+  every write; a write's must stay, because a write waits on fsync.
+- **Secondary finding:** a panic inside the `do_get` reader drops the
+  channel's sender. The stream then ends as if the answer were complete, and
+  the client sees fewer rows under an OK status. Not reproduced; found by
+  reading.
+- **Artifacts:** the one-batch sink prototype is
+  `.agents-workspace/tmp/percall/lib.rs.sink`. The binaries are
+  `.agents-workspace/tmp/prof/yesnod-fp-{after2,sink,bip,inline}`.
+
+**Addendum, the same day: the hybrid, implemented.** The user chose it.
+- **The shape.**
+  - **The read is a state machine.** The `do_get` read closure is now
+    `ReadBatches`, which produces one item per `step`. It has phases for
+    opening the snapshot, lending a bitvector, staging masks, the container
+    wire and the ordinal wire.
+  - **The budget.** Each phase spends a chunk budget before the work it pays
+    for, so running out leaves the state exactly where it was.
+  - **Where it runs.** `do_get` takes one step on the worker. A bare-key read
+    gets `INLINE_READ_CHUNKS` (16, at most about 128 KiB of store); an
+    expression read gets 0, because lowering and `collect_set` are unbounded
+    before the first chunk. If that step finishes the answer, the response is
+    built without ever leaving the worker. Otherwise the same value moves to
+    `spawn_blocking` and continues there under an unlimited budget.
+  - **The chunk source is `Send`.** `windowed_source` returns a `Window` enum
+    over `KeyStream` and `SetStream`, because `BoxedStream` is not `Send`.
+    `Window` forwards every `ChunkStream` method, the defaulted ones
+    included.
+- **The panic finding is fixed on the pool side.** The blocking walk runs
+  under `catch_unwind`, and a panic is sent as a fault instead of ending the
+  stream as if complete. A panic on the worker fails the RPC, as before.
+- **The test.** `a_read_cut_at_any_budget_answers_what_an_uncut_read_answers`
+  is a unit test in `yesno-flight`.
+  - **What it reads:** eight tickets, covering both wires and four bitvector
+    windows (lent whole, lent then staged, staged only, refused), plus an
+    expression over the ordinal wire and over the bitvector wire.
+  - **What it checks:** each read is cut at every budget from 0 to 80 and
+    must equal an uncut walk batch for batch, and the uncut ordinal answer
+    must equal the inserted set.
+  - **Checked against a planted bug:** a masks walk that takes its mask
+    before checking the budget fails it, at budget 13.
+- **Measured, alternating with the committed code and the throwaway inline
+  variant:**
+
+  ```text
+  c=1, raw DoGet           p50       server CPU/call   switches/call
+    HEAD (spawn_blocking)  265-330   171-214 us        4.4-4.5
+    hybrid                 46-49     50-57 us          1.1
+    inline (throwaway)     47-52     55-61 us          1.1
+
+  rtt yn_read              server CPU/op   c=16 ops/s   c=64 ops/s   c=64 p50
+    HEAD                   26 us           94-96k       142k         0.39 ms
+    hybrid                 18.2 us         104-108k     182-192k     0.24-0.25 ms
+    inline (throwaway)     18.4 us         110k         186-189k     0.25-0.26 ms
+  ```
+
+  The host was quieter than in the morning's runs, and HEAD's c=1 numbers
+  were worse for it, which fits the idle-state reading of the slow mode.
+- **Docs moved with it:**
+  - `yesno-flight`'s module header (now *Page faults are bounded on the
+    reactor*);
+  - `tests/reactor.rs`'s header;
+  - LTM `database-apis-and-satellite-crates.md`.
+- **Left alone:** `GetFlightInfo` and every write still take the hop. A
+  write must, because it waits on fsync.
