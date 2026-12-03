@@ -6206,6 +6206,9 @@ mod tests {
     /// it on a fixture that cannot produce the state would be a test that passes
     /// for the wrong reason.
     #[test]
+    // Counts allocated blocks through `st_blocks`, and punching is Linux-only
+    // anyway: a Windows shard file is fully allocated by design.
+    #[cfg(unix)]
     fn a_reopen_in_this_process_does_not_punch_inherited_slabs() {
         use std::os::unix::fs::MetadataExt;
         let dir = tmpdir("punch-inherited");

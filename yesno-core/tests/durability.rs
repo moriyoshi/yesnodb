@@ -3535,13 +3535,14 @@ fn a_corrupt_standalone_payload_fails_a_real_verify() {
     // the shard is a **sparse** 1 GiB address space, and `fs::write` of the
     // whole thing would materialise every hole.
     {
-        use std::os::unix::fs::FileExt;
-        let f = std::fs::OpenOptions::new()
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = std::fs::OpenOptions::new()
             .write(true)
             .open(&shard)
             .unwrap();
         let b = bytes[at + len / 2] ^ 0xFF;
-        f.write_at(&[b], (at + len / 2) as u64).unwrap();
+        f.seek(SeekFrom::Start((at + len / 2) as u64)).unwrap();
+        f.write_all(&[b]).unwrap();
         f.sync_all().unwrap();
     }
 
@@ -3776,13 +3777,14 @@ fn a_corrupt_standalone_payload_is_refused_by_the_read_path() {
     // Flip one byte in the middle of the payload. The trailer is untouched, so
     // only the recomputed checksum can tell.
     {
-        use std::os::unix::fs::FileExt;
-        let f = std::fs::OpenOptions::new()
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = std::fs::OpenOptions::new()
             .write(true)
             .open(&shard)
             .unwrap();
         let b = bytes[at + len / 2] ^ 0xFF;
-        f.write_at(&[b], (at + len / 2) as u64).unwrap();
+        f.seek(SeekFrom::Start((at + len / 2) as u64)).unwrap();
+        f.write_all(&[b]).unwrap();
         f.sync_all().unwrap();
     }
 

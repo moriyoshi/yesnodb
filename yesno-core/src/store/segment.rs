@@ -49,7 +49,52 @@
 //!    would turn that from impossible into merely unlikely.
 //!
 //! This relies on `pwrite` and `MAP_SHARED` being coherent through a unified
-//! page cache — true on Linux and macOS, not portable to Windows.
+//! page cache. That is true on Linux and macOS, and **measured true on Windows
+//! for cached I/O on local NTFS** (2026-12-03, 0 stale reads in about 170 M
+//! checks across threads, processes and growth; `LTM/windows-port-feasibility.md`),
+//! which is what the Windows write path below relies on.
+//!
+//! # Durability on Windows: flush the written ranges, not the file
+//!
+//! **`FlushFileBuffers` on a file with a live mapping walks the whole mapping.**
+//! It costs in proportion to the file's total mapped bytes, and such flushes
+//! serialize across the machine. Measured: 65 flushes per second in total
+//! across 16 threads on mapped 1 GiB files, against about 3 800 unmapped; one
+//! 1 GiB view and sixteen 64 MiB views cost the same. `SuperblockCommit::run`
+//! syncs three times per shard checkpoint, so that is a checkpoint's cost.
+//! WSL2 on the same machine showed no such effect, so it is Windows', not the
+//! drive's.
+//!
+//! So on Windows, [`SegmentedMmap::sync`] does not flush the file. It flushes
+//! **exactly the ranges written since the last sync**, with `FlushViewOfFile`
+//! over this module's own read-only view (measured to write pages `WriteFile`
+//! dirtied, one device write per page). Then it flushes the drive's cache,
+//! through a one-byte companion file, `<shard>.flush`, that is never mapped. The
+//! byte is rewritten each time so that NTFS certainly sends the flush; a
+//! drive's cache flush covers every completed write, whichever file it went to.
+//!
+//! **Neither primitive makes NTFS metadata durable**, and the metadata that
+//! matters is the valid data length. A write past it moves it, and a crash that
+//! loses the move reads the write back as zeroes. So:
+//!
+//! - The file is not sparse. Clusters are allocated at `set_len`, and a write
+//!   below the valid data length changes no metadata at all.
+//! - A write that ends at or below `durable_vdl` takes the range path.
+//!   `durable_vdl` is the valid data length **queried** (`FSCTL_QUERY_FILE_REGIONS`)
+//!   before a full flush that then completed. It is never assumed: a single
+//!   zero byte written past the valid data length was measured **not** to move
+//!   it.
+//! - Any other write, and any growth, marks the metadata dirty, and the next
+//!   sync is a full `FlushFileBuffers`. Such a write also pads: it writes one
+//!   4 KiB page of zeroes at the next `VDL_STEP` boundary, so that the valid data
+//!   length moves ahead and the checkpoints after it take the range path. The
+//!   padding lands only above every byte ever written. At open that floor is the
+//!   queried valid data length, above which the file reads as zeroes anyway,
+//!   so padding never changes what the file holds.
+//!
+//! The price is that a Windows shard file is fully allocated, a whole
+//! `SEGMENT_SIZE` at a time, where Linux leaves holes; and `punch` returns no
+//! space there.
 //!
 //! # Refcounting is one of three reclamation conditions, not the rule
 //!
@@ -234,6 +279,10 @@ pub struct SegmentedMmap {
     /// rather than conservative because I2 forbids rewriting a published extent:
     /// a write can only land on space no snapshot can reach.
     verified: Vec<Mutex<VerifiedCache>>,
+    /// The Windows durability path; `None` for a read-only open. See the
+    /// module header, "Durability on Windows".
+    #[cfg(windows)]
+    win: Option<win::Durability>,
 }
 
 /// Bounded two-generation set of verified regions.
@@ -436,13 +485,18 @@ impl SegmentedMmap {
     }
 
     fn open_with_access(path: impl AsRef<Path>, writable: bool) -> std::io::Result<Self> {
+        let path = path.as_ref();
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(writable)
             .create(writable)
             .truncate(false)
             .open(path)?;
+        #[cfg(windows)]
+        let win = writable.then(|| win::Durability::open(path, &file));
         let this = SegmentedMmap {
+            #[cfg(windows)]
+            win,
             file,
             segs: Mutex::new(Arc::new(Vec::new())),
             pinned: (0..CACHE_SHARDS)
@@ -471,6 +525,10 @@ impl SegmentedMmap {
         let have = self.file_len()?;
         if want > have {
             self.file.set_len(want)?;
+            #[cfg(windows)]
+            if let Some(win) = &self.win {
+                win.metadata_changed();
+            }
         }
         self.remap_to_file_len()
     }
@@ -854,18 +912,386 @@ impl SegmentedMmap {
             self.invalidate_verified(cell, data.len() as u64);
             r
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let r = match &self.win {
+                Some(win) => win.write(&self.file, cell, data),
+                None => win::write_all(&self.file, data, cell),
+            };
+            // After the write, for the reason the Unix arm gives.
+            self.invalidate_verified(cell, data.len() as u64);
+            r
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (cell, data);
             Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
-                "pwrite-based page store requires a unix target",
+                "the page store needs a unix or windows target",
             ))
         }
     }
 
+    /// Make every write that returned before this call durable.
+    ///
+    /// On Windows this is the range flush the module header describes, or a
+    /// full flush when metadata changed; elsewhere it is `fdatasync`.
     pub fn sync(&self) -> std::io::Result<()> {
+        #[cfg(windows)]
+        if let Some(win) = &self.win {
+            return win.sync(&self.file, &self.published_segments());
+        }
         self.file.sync_data()
+    }
+}
+
+/// The Windows durability path. The module header's "Durability on Windows"
+/// is the design; this is its bookkeeping.
+#[cfg(windows)]
+mod win {
+    use std::fs::{File, OpenOptions};
+    use std::os::windows::fs::FileExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use super::{MmapSegment, SEGMENT_SIZE};
+
+    /// How far a write past the valid data length pads it ahead.
+    ///
+    /// Each crossing costs one full flush and a synchronous NTFS zero-fill of
+    /// the gap it pads over, measured at about 0.35 ms per MiB. 8 MiB is four
+    /// slabs: a growing shard pays a full flush about once per 8 MiB instead of
+    /// once per checkpoint, and a zero-fill of a few milliseconds each time.
+    pub(super) const VDL_STEP: u64 = 8 << 20;
+
+    /// The padding write: one whole page. A single zero byte past the valid
+    /// data length was measured not to move it; a whole page of zeroes did.
+    const PAD: u64 = 4096;
+
+    /// `FSCTL_QUERY_FILE_REGIONS` and its `FILE_REGION_USAGE_VALID_CACHED_DATA`.
+    const FSCTL_QUERY_FILE_REGIONS: u32 = 0x0009_0284;
+    const FILE_REGION_USAGE_VALID_CACHED_DATA: u32 = 1;
+
+    pub(super) fn write_all(file: &File, data: &[u8], off: u64) -> std::io::Result<()> {
+        let mut done = 0;
+        while done < data.len() {
+            let n = file.seek_write(&data[done..], off + done as u64)?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            done += n;
+        }
+        Ok(())
+    }
+
+    pub(super) struct Durability {
+        /// The never-mapped file whose flush flushes the drive. `None` if it
+        /// could not be created, and then every sync is a full one.
+        sentinel: Option<File>,
+        /// The highest offset any write has reached, and the floor below which
+        /// padding may not go. At open it is the queried valid data length,
+        /// above which the file reads as zeroes; `u64::MAX`, which disables
+        /// padding, if that query failed. The lock also serializes every write
+        /// that does not take the fast path, so padding never lands under a
+        /// write in flight.
+        written_hi: Mutex<u64>,
+        /// A valid data length queried before a full flush that completed. A
+        /// write ending at or below it changes no metadata.
+        durable_vdl: AtomicU64,
+        /// Set by a write past `durable_vdl` and by growth; the next sync is a
+        /// full one. Starts set, so the first sync makes the length durable.
+        meta_dirty: AtomicBool,
+        /// `( start, len )` written since the last sync, coalesced when
+        /// adjacent.
+        pending: Mutex<Vec<(u64, u64)>>,
+        #[cfg(test)]
+        pub(super) full_flushes: AtomicU64,
+        #[cfg(test)]
+        pub(super) range_flushes: AtomicU64,
+    }
+
+    impl Durability {
+        pub(super) fn open(path: &Path, file: &File) -> Self {
+            let written_hi = match file.metadata() {
+                Ok(m) => valid_data_length(file, m.len()).unwrap_or(u64::MAX),
+                Err(_) => u64::MAX,
+            };
+            let mut sentinel = path.as_os_str().to_owned();
+            sentinel.push(".flush");
+            let sentinel = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(sentinel)
+                .ok();
+            Durability {
+                sentinel,
+                written_hi: Mutex::new(written_hi),
+                durable_vdl: AtomicU64::new(0),
+                meta_dirty: AtomicBool::new(true),
+                pending: Mutex::new(Vec::new()),
+                #[cfg(test)]
+                full_flushes: AtomicU64::new(0),
+                #[cfg(test)]
+                range_flushes: AtomicU64::new(0),
+            }
+        }
+
+        pub(super) fn metadata_changed(&self) {
+            self.meta_dirty.store(true, Ordering::Release);
+        }
+
+        #[cfg(test)]
+        pub(super) fn durable_vdl(&self) -> u64 {
+            self.durable_vdl.load(Ordering::Acquire)
+        }
+
+        fn record(&self, start: u64, len: u64) {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            match pending.last_mut() {
+                Some((s, l)) if *s + *l == start => *l += len,
+                _ => pending.push((start, len)),
+            }
+        }
+
+        pub(super) fn write(&self, file: &File, cell: u64, data: &[u8]) -> std::io::Result<()> {
+            let end = cell + data.len() as u64;
+            if end <= self.durable_vdl.load(Ordering::Acquire) {
+                let r = write_all(file, data, cell);
+                // Recorded after the write, never before: a sync that took the
+                // range first would flush nothing and drop it.
+                self.record(cell, data.len() as u64);
+                return r;
+            }
+            let mut hi = self.written_hi.lock().unwrap_or_else(|e| e.into_inner());
+            let r = write_all(file, data, cell);
+            // Set after the write, failed or not: a sync between a store made
+            // before it and the write's completion would clear it and flush too
+            // early, leaving the length the write moved unflushed.
+            self.meta_dirty.store(true, Ordering::Release);
+            self.record(cell, data.len() as u64);
+            *hi = (*hi).max(end);
+            r?;
+            self.pad(file, &mut hi, end);
+            Ok(())
+        }
+
+        /// Move the valid data length ahead to the next `VDL_STEP` boundary,
+        /// when there is room above every byte ever written.
+        fn pad(&self, file: &File, hi: &mut u64, end: u64) {
+            let Ok(len) = file.metadata().map(|m| m.len()) else {
+                return;
+            };
+            let target = end.next_multiple_of(VDL_STEP).min(len);
+            let target = target - target % PAD;
+            let Some(floor) = hi.checked_add(PAD) else {
+                return;
+            };
+            if target < floor {
+                return;
+            }
+            if write_all(file, &[0u8; PAD as usize], target - PAD).is_ok() {
+                *hi = target;
+                self.record(target - PAD, PAD);
+            }
+        }
+
+        pub(super) fn sync(
+            &self,
+            file: &File,
+            segs: &Arc<Vec<Arc<MmapSegment>>>,
+        ) -> std::io::Result<()> {
+            let ranges =
+                std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
+            let dirty = self.meta_dirty.swap(false, Ordering::AcqRel);
+            let r = if dirty {
+                self.full(file)
+            } else if ranges.is_empty() {
+                Ok(())
+            } else {
+                self.ranged(file, segs, &ranges)
+            };
+            if r.is_err() {
+                // The ranges taken above are gone; a full flush covers them.
+                self.meta_dirty.store(true, Ordering::Release);
+            }
+            r
+        }
+
+        fn full(&self, file: &File) -> std::io::Result<()> {
+            // Queried **before** the flush, so whatever it reports is covered by
+            // the flush that follows. A write racing the flush is past this
+            // value and has set `meta_dirty` again.
+            let vdl = file
+                .metadata()
+                .and_then(|m| valid_data_length(file, m.len()));
+            file.sync_data()?;
+            if let Ok(vdl) = vdl {
+                self.durable_vdl.fetch_max(vdl, Ordering::AcqRel);
+            }
+            #[cfg(test)]
+            self.full_flushes.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn ranged(
+            &self,
+            file: &File,
+            segs: &[Arc<MmapSegment>],
+            ranges: &[(u64, u64)],
+        ) -> std::io::Result<()> {
+            let Some(sentinel) = &self.sentinel else {
+                return self.full(file);
+            };
+            for &(start, len) in ranges {
+                let end = start + len;
+                let mut at = start;
+                while at < end {
+                    let Some(seg) = segs
+                        .get((at / SEGMENT_SIZE) as usize)
+                        .filter(|seg| seg.covers(at, 1))
+                    else {
+                        // Not mapped here: nothing to flush a range through.
+                        return self.full(file);
+                    };
+                    let seg_end = seg.base() + seg.as_slice().len() as u64;
+                    let off = (at - seg.base()) as usize;
+                    let n = (end.min(seg_end) - at) as usize;
+                    flush_view(&seg.as_slice()[off..off + n])?;
+                    at += n as u64;
+                }
+            }
+            // Dirtied first, so NTFS has something to flush and certainly sends
+            // the drive its cache flush.
+            write_all(sentinel, &[0], 0)?;
+            sentinel.sync_data()?;
+            #[cfg(test)]
+            self.range_flushes.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    /// Write the dirty pages under `bytes` to the drive and wait for them.
+    fn flush_view(bytes: &[u8]) -> std::io::Result<()> {
+        // SAFETY: `bytes` borrows a live mapping (the caller holds its
+        // `Arc<MmapSegment>`), so the whole range is mapped for the duration of
+        // the call. `FlushViewOfFile` writes no memory in this process: it asks
+        // the memory manager to write that range's dirty pages to the file.
+        if unsafe { FlushViewOfFile(bytes.as_ptr().cast(), bytes.len()) } != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    /// The file's valid data length, from `FSCTL_QUERY_FILE_REGIONS`.
+    ///
+    /// For a file that is not sparse the valid data is a prefix, so the answer
+    /// is a valid region at offset 0, or an invalid one meaning 0. Anything
+    /// else is reported as an error, and the caller takes the conservative
+    /// branch.
+    pub(super) fn valid_data_length(file: &File, len: u64) -> std::io::Result<u64> {
+        if len == 0 {
+            // The FSCTL refuses a zero-length range with `ERROR_INVALID_PARAMETER`.
+            return Ok(0);
+        }
+        #[repr(C)]
+        struct Input {
+            offset: i64,
+            length: i64,
+            usage: u32,
+            reserved: u32,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Region {
+            offset: i64,
+            length: i64,
+            usage: u32,
+            reserved: u32,
+        }
+        #[repr(C)]
+        struct Output {
+            flags: u32,
+            total: u32,
+            count: u32,
+            reserved: u32,
+            regions: [Region; 4],
+        }
+        let input = Input {
+            offset: 0,
+            length: len as i64,
+            usage: FILE_REGION_USAGE_VALID_CACHED_DATA,
+            reserved: 0,
+        };
+        let empty = Region {
+            offset: 0,
+            length: 0,
+            usage: 0,
+            reserved: 0,
+        };
+        let mut out = Output {
+            flags: 0,
+            total: 0,
+            count: 0,
+            reserved: 0,
+            regions: [empty; 4],
+        };
+        let mut returned = 0u32;
+        // SAFETY: both buffers are locals sized by their own types, alive and
+        // not otherwise borrowed across the call, which is synchronous (no
+        // `OVERLAPPED`). The handle is `file`'s, which outlives the call.
+        let ok = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                FSCTL_QUERY_FILE_REGIONS,
+                (&input as *const Input).cast(),
+                std::mem::size_of::<Input>() as u32,
+                (&mut out as *mut Output).cast(),
+                std::mem::size_of::<Output>() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let regions = &out.regions[..(out.count as usize).min(out.regions.len())];
+        let unexpected = || std::io::Error::other("unexpected valid-data regions");
+        let first = regions.first().ok_or_else(unexpected)?;
+        if first.offset != 0 || first.length < 0 {
+            return Err(unexpected());
+        }
+        if first.usage & FILE_REGION_USAGE_VALID_CACHED_DATA == 0 {
+            return Ok(0);
+        }
+        if regions[1..]
+            .iter()
+            .any(|r| r.usage & FILE_REGION_USAGE_VALID_CACHED_DATA != 0)
+        {
+            return Err(unexpected());
+        }
+        Ok(first.length as u64)
+    }
+
+    // Declared here rather than taking a `windows-sys` dependency: `yesno-core`
+    // promises five direct dependencies (`db/readers.rs` gives the history).
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn FlushViewOfFile(base: *const core::ffi::c_void, len: usize) -> i32;
+        fn DeviceIoControl(
+            device: *mut core::ffi::c_void,
+            code: u32,
+            input: *const core::ffi::c_void,
+            input_len: u32,
+            output: *mut core::ffi::c_void,
+            output_len: u32,
+            returned: *mut u32,
+            overlapped: *mut core::ffi::c_void,
+        ) -> i32;
     }
 }
 
@@ -903,6 +1329,193 @@ mod tests {
     impl Drop for Cleanup {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
+            // The Windows durability path's companion file.
+            let mut flush = self.0.as_os_str().to_owned();
+            flush.push(".flush");
+            let _ = std::fs::remove_file(flush);
+        }
+    }
+
+    #[cfg(windows)]
+    fn win_counts(m: &SegmentedMmap) -> (u64, u64) {
+        use std::sync::atomic::Ordering;
+        let w = m
+            .win
+            .as_ref()
+            .expect("a writable open has the durability path");
+        (
+            w.full_flushes.load(Ordering::Relaxed),
+            w.range_flushes.load(Ordering::Relaxed),
+        )
+    }
+
+    /// The range path is taken exactly when no metadata changed: after the
+    /// first full flush makes the valid data length durable, a write below it
+    /// syncs by range, and a write past it, or growth, forces a full flush.
+    #[cfg(windows)]
+    #[test]
+    fn windows_sync_flushes_ranges_only_below_the_durable_valid_length() {
+        let path = tmp("win-range");
+        let _c = Cleanup(path.clone());
+        let m = SegmentedMmap::open(&path).unwrap();
+        m.grow_to(SLAB_SIZE).unwrap();
+
+        // Fresh: metadata is dirty, so the first sync is full, and the write
+        // padded the valid data length out to the first `VDL_STEP` boundary.
+        m.write_at(SLAB_META, &[1u8; 4096]).unwrap();
+        m.sync().unwrap();
+        assert_eq!(win_counts(&m), (1, 0));
+        let durable = m.win.as_ref().unwrap().durable_vdl();
+        assert_eq!(
+            durable,
+            win::VDL_STEP,
+            "the padding did not move the valid data length"
+        );
+
+        // Below it: the range path, repeatedly.
+        for i in 0..3u8 {
+            m.write_at(SLAB_META + 8192, &[i; 4096]).unwrap();
+            m.sync().unwrap();
+        }
+        assert_eq!(win_counts(&m), (1, 3));
+
+        // Nothing written: nothing flushed.
+        m.sync().unwrap();
+        assert_eq!(win_counts(&m), (1, 3));
+
+        // Past it: full again.
+        m.write_at(durable + 4096, &[9u8; 4096]).unwrap();
+        m.sync().unwrap();
+        assert_eq!(win_counts(&m), (2, 3));
+
+        // Growth is a metadata change even with nothing written.
+        m.grow_to(SEGMENT_SIZE + SLAB_SIZE).unwrap();
+        m.sync().unwrap();
+        assert_eq!(win_counts(&m), (3, 3));
+
+        // And everything written reads back.
+        assert_eq!(m.read_at(SLAB_META, 4096).unwrap(), vec![1u8; 4096]);
+        assert_eq!(m.read_at(SLAB_META + 8192, 4096).unwrap(), vec![2u8; 4096]);
+        assert_eq!(m.read_at(durable + 4096, 4096).unwrap(), vec![9u8; 4096]);
+    }
+
+    /// The padding floor at open is the **queried** valid data length, not an
+    /// assumed one. Live bytes in the page just below a `VDL_STEP` boundary are
+    /// exactly where a low write after a reopen would pad if the floor were
+    /// taken as zero; they must survive it. Verified by sabotage: with the floor
+    /// at open forced to 0, this test fails and the property below did not.
+    #[cfg(windows)]
+    #[test]
+    fn windows_a_reopen_pads_only_above_what_is_on_disk() {
+        let path = tmp("win-reopen");
+        let _c = Cleanup(path.clone());
+        let step = win::VDL_STEP;
+        {
+            let m = SegmentedMmap::open(&path).unwrap();
+            m.grow_to(SLAB_SIZE).unwrap();
+            // Ends exactly on the boundary, so it pads nothing itself.
+            m.write_at(step - 4096, &[5u8; 4096]).unwrap();
+            m.sync().unwrap();
+        }
+        let file = std::fs::File::open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        assert_eq!(win::valid_data_length(&file, len).unwrap(), step);
+
+        let m = SegmentedMmap::open(&path).unwrap();
+        // Below everything on disk, and past `durable_vdl`, which a fresh open
+        // starts at 0: this write takes the padding branch.
+        m.write_at(SLAB_META, &[6u8; 100]).unwrap();
+        m.sync().unwrap();
+        assert_eq!(
+            m.read_at(step - 4096, 4096).unwrap(),
+            vec![5u8; 4096],
+            "padding landed on bytes written before the reopen"
+        );
+        assert_eq!(m.read_at(SLAB_META, 100).unwrap(), vec![6u8; 100]);
+
+        // A write just above the old valid length pads to the next boundary.
+        m.write_at(step + 100, &[7u8; 10]).unwrap();
+        m.sync().unwrap();
+        assert_eq!(win::valid_data_length(&file, len).unwrap(), 2 * step);
+        assert_eq!(m.read_at(step + 100, 10).unwrap(), vec![7u8; 10]);
+    }
+
+    #[cfg(windows)]
+    mod windows_padding {
+        use super::*;
+        use proptest::prelude::*;
+
+        #[derive(Debug, Clone)]
+        enum Op {
+            /// Write `len` copies of `byte` at `at`. A zero `byte` is the case
+            /// that does not move the valid data length.
+            Write {
+                at: u64,
+                len: usize,
+                byte: u8,
+            },
+            Sync,
+            Reopen,
+        }
+
+        /// Four `VDL_STEP`s, so writes land below, across and above padding.
+        const SPAN: u64 = 4 * win::VDL_STEP;
+
+        /// Uniform offsets, or writes ending just below a `VDL_STEP` boundary:
+        /// the page padding targets. Uniform offsets alone almost never put live
+        /// data there, and a sabotaged floor went unnoticed until this bias.
+        fn at_and_len() -> impl Strategy<Value = (u64, usize)> {
+            prop_oneof![
+                (0..SPAN - 8192, 1usize..8192),
+                (1..=3u64, 1usize..4096, 0usize..4096)
+                    .prop_map(|(k, len, gap)| (k * win::VDL_STEP - (len + gap) as u64, len)),
+            ]
+        }
+
+        fn op() -> impl Strategy<Value = Op> {
+            prop_oneof![
+                6 => (at_and_len(), prop_oneof![Just(0u8), 1u8..])
+                    .prop_map(|((at, len), byte)| Op::Write { at, len, byte }),
+                2 => Just(Op::Sync),
+                2 => Just(Op::Reopen),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+
+            /// **Padding never changes what the file holds.** Every byte reads
+            /// back as the last write to it put there, or zero, through syncs
+            /// and reopens. A padding write that landed under a live byte, or
+            /// a floor taken from an assumed rather than a queried length,
+            /// fails this.
+            #[test]
+            fn padding_never_changes_what_the_file_holds(ops in prop::collection::vec(op(), 1..40)) {
+                let path = tmp("win-pad-prop");
+                let _c = Cleanup(path.clone());
+                let _ = std::fs::remove_file(&path);
+                let mut oracle = vec![0u8; SPAN as usize];
+                let mut m = SegmentedMmap::open(&path).unwrap();
+                m.grow_to(SPAN).unwrap();
+                for op in ops {
+                    match op {
+                        Op::Write { at, len, byte } => {
+                            m.write_at(at, &vec![byte; len]).unwrap();
+                            oracle[at as usize..at as usize + len].fill(byte);
+                        }
+                        Op::Sync => m.sync().unwrap(),
+                        Op::Reopen => {
+                            m.sync().unwrap();
+                            drop(m);
+                            m = SegmentedMmap::open(&path).unwrap();
+                        }
+                    }
+                }
+                m.sync().unwrap();
+                let got = m.read_at(0, SPAN as usize).unwrap();
+                let first = got.iter().zip(&oracle).position(|(a, b)| a != b);
+                prop_assert!(first.is_none(), "first difference at byte {:?}", first);
+            }
         }
     }
 

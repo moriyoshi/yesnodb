@@ -7868,3 +7868,108 @@ across the machine.
 
 The durability path is the port's real design question. Tables are in
 `LTM/windows-port-feasibility.md`.
+
+**Fourth addendum: the same measurement on Linux on the same machine.**
+WSL2 (Ubuntu 24.04, x86_64, ext4 on the same NVMe drive) flushes a mapped
+1 GiB file exactly as fast as an unmapped one: 2 790/s against 2 800/s with
+16 threads, where native Windows manages 65/s. The coherence checks pass there
+too. So the mapped-flush cost is Windows' own, not the hardware's. The
+details are in `LTM/windows-port-feasibility.md`.
+
+**Fifth addendum: the mapped flush can be avoided.**
+
+- The cost is the data flush walking the mapped section, not the device cache
+  flush: `NtFlushBuffersFileEx` with data-only or no-sync flags is just as
+  slow.
+- `FlushViewOfFile` on only the written range of the read-only view writes the
+  pages `WriteFile` dirtied, at one 4 KiB device write per call by the disk
+  counters. Followed by a device flush through a small unmapped file, it gives
+  7 207/s at 16 threads against today's 65/s.
+- `FILE_FLAG_WRITE_THROUGH` writes need no flush at all (68 204/s), but
+  whether they are durable on this drive needs a power-loss test.
+- Neither route covers NTFS metadata, so a Windows design would bring the
+  valid data length to the end at growth and give up holes.
+
+The details are in `LTM/windows-port-feasibility.md`.
+
+## 2026-12-03 -- The Windows page store flushes written ranges, not the file
+
+The user chose the range flush. Implemented in `store/segment.rs`, with what
+`yesno-core` needed to build and run on Windows at all. Before this,
+`write_at` returned `Unsupported` there and `db/readers.rs` did not compile.
+
+**What changed**
+
+- **`SegmentedMmap::sync` on Windows.** When no metadata changed, it calls
+  `FlushViewOfFile` over exactly the ranges written since the last sync,
+  then flushes the drive's cache through a never-mapped companion file,
+  `<shard>.flush`. The companion file's byte is rewritten first, so the
+  flush is certainly sent.
+- **The full `FlushFileBuffers`** runs when metadata did change: growth, or
+  a write past `durable_vdl`. `durable_vdl` is a valid data length *queried*
+  (`FSCTL_QUERY_FILE_REGIONS`) before a full flush that then completed.
+  Such a write also pads the valid data length out to the next 8 MiB
+  boundary, with one 4 KiB page of zeroes, so later checkpoints take the
+  range path. The floor for padding is the queried length at open, raised
+  by every write.
+- **Shard files on Windows are not sparse.** Linux behaviour is unchanged:
+  every new arm is `cfg(windows)`.
+- **`db/readers.rs`** uses `std`'s `File::try_lock`/`unlock` (still `flock`
+  on Unix) instead of the hand-declared `flock`, and has a Windows
+  `pid_is_live` (`OpenProcess`, `GetExitCodeProcess`).
+- **`wal/writer.rs`** has a Windows positional write, and a `sync_parent` that
+  opens the directory with `FILE_FLAG_BACKUP_SEMANTICS` and write access.
+- **Two tests:** the `st_blocks` test is gated to Unix, and the two
+  `durability.rs` corruption tests use seek plus write.
+
+**Two findings that shaped it**, both measured on vienne before coding:
+
+- `FSCTL_QUERY_FILE_REGIONS` reports the valid data length exactly, and it
+  survives a flush and a reopen.
+- **A single zero byte written past the valid data length does not move
+  it**, while a single `0x01` byte or a 4 KiB page of zeroes does. So the
+  code never assumes a write moved the length. It only trusts a queried
+  value, and pads with a whole page.
+
+**Results**
+
+- On Windows, `cargo test -p yesno-core --all-features` passes **1 331 of
+  1 332**. The one failure is `crash_acknowledged`, the mandatory lock on
+  `LOCK`, which is out of scope here.
+- The two checkpoint-timing tests that failed under full parallel load with
+  1 GiB segments now pass. `concurrency` manages 69–72 checkpoints with a
+  244 KB peak, against 20–27 and 270–280 KB before; Linux gives 96–107 and
+  244 KB.
+- On Linux the suite passes 1 331 of 1 331, and clippy and fmt are clean.
+
+**Tests, and a calibration that found a hole in them.** Three new
+`cfg(windows)` tests in `store/segment.rs`:
+
+- the range path is taken exactly when no metadata changed (flush counters);
+- a reopen pads only above what is on disk;
+- a property test that padding never changes what the file holds, through
+  syncs and reopens, with zero-valued writes included.
+
+The first sabotage, forcing the padding floor at open to 0, **passed every
+test**. Uniform random writes almost never put live bytes in the one page
+padding targets. The reopen test now writes live bytes exactly there before
+reopening. The property test biases half its writes to end just below an
+8 MiB boundary. With the same sabotage, both now fail: "padding landed on
+bytes written before the reopen", and a first difference at byte 8 388 607.
+
+**`unsafe`.** The policy asks for a SAFETY comment, a JOURNAL note, and a
+property test that fails if the invariant breaks.
+
+- `db/readers.rs` lost two blocks (`flock`) and gained one (`pid_is_live`);
+  `store/segment.rs` gained two (`FlushViewOfFile`, `DeviceIoControl`). The
+  `miri-cannot-reach-the-mmap-unsafe-sites` count is now 94 blocks.
+- `FlushViewOfFile` takes a `&[u8]` borrowed from a held `Arc<MmapSegment>`,
+  so its range is mapped by construction.
+- The `DeviceIoControl` buffers are locals sized by their own types.
+- The invariant the new code actually relies on, that padding lands only
+  above every byte ever written, is the property above, calibrated by
+  sabotage.
+
+**Not verified: durability under power loss.** Every primitive is a
+documented flush, but nothing here cut power. Also untested: ReFS and Dev
+Drive, where valid data length behaviour may differ.

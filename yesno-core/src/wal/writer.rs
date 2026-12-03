@@ -762,8 +762,32 @@ fn discover_generations(path: &Path) -> Result<Option<Vec<Generation>>> {
     Ok(Some(generations))
 }
 
+#[cfg(unix)]
 fn sync_parent(path: &Path) -> Result<()> {
     File::open(path.parent().unwrap_or_else(|| Path::new(".")))
+        .and_then(|dir| dir.sync_all())
+        .map_err(io_err)
+}
+
+/// The directory entry made by a rename, made durable.
+///
+/// Windows refuses `File::open` on a directory, and refuses `FlushFileBuffers`
+/// on a directory handle opened for reading only: both answer access denied.
+/// Opened with `FILE_FLAG_BACKUP_SEMANTICS` **and** write access, the flush
+/// succeeds. Measured on Windows 11 NTFS on 2026-12-03.
+#[cfg(windows)]
+fn sync_parent(path: &Path) -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(parent)
         .and_then(|dir| dir.sync_all())
         .map_err(io_err)
 }
@@ -937,11 +961,22 @@ fn write_all_at(file: &File, off: u64, data: &[u8]) -> Result<()> {
     file.write_all_at(data, off).map_err(io_err)
 }
 
-#[cfg(not(unix))]
-fn write_all_at(_file: &File, _off: u64, _data: &[u8]) -> Result<()> {
-    Err(CodecError::Invariant(
-        "the write-ahead log requires a unix target",
-    ))
+#[cfg(windows)]
+fn write_all_at(file: &File, off: u64, data: &[u8]) -> Result<()> {
+    // `seek_write` moves the handle's file pointer as a side effect, which
+    // nothing in this module reads: every access is positional.
+    use std::os::windows::fs::FileExt;
+    let mut done = 0;
+    while done < data.len() {
+        let n = file
+            .seek_write(&data[done..], off + done as u64)
+            .map_err(io_err)?;
+        if n == 0 {
+            return Err(io_err(std::io::ErrorKind::WriteZero.into()));
+        }
+        done += n;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

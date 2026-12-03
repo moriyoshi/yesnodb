@@ -119,7 +119,16 @@ Two of the baseline runs reported two failures rather than one. Their names were
 | 4 GiB, unmapped | 1 136/s | 3 795/s |
 | 4 GiB, mapped | 292/s, p50 3.34 ms | 65/s, p50 252 ms |
 
-- On Linux the 1 GiB mapped case runs at 3.6 / 5.9 ms p50, the same as unmapped. This host's fsync is simply slower than vienne's unmapped flush.
+- On the aarch64 Linux host the 1 GiB mapped case runs at 3.6 / 5.9 ms p50, the same as unmapped. That host's fsync is simply slower than vienne's unmapped flush.
+- **Linux on the same hardware rules the hardware out.** On WSL2 Ubuntu 24.04 on vienne (x86_64, ext4 on a VHDX on the same NVMe drive, Rust 1.100.1), mapping makes no difference:
+
+  | WSL2 on vienne | `n` = 1 | `n` = 16 |
+  |---|---|---|
+  | 1 GiB, unmapped | 361/s, p50 2.60 ms | 2 800/s, p50 5.5 ms |
+  | 1 GiB, mapped | 373/s, p50 2.59 ms | 2 790/s, p50 5.4 ms |
+  | 4 GiB, mapped | 373/s | 2 763/s |
+
+  The same run also repeated every coherence check, with 0 stale reads (175 M thread checks, 50 000 cross-process). So the mapped-flush cost belongs to Windows' cache and memory manager, not to the drive.
 - The cost stopped growing between 1 GiB and 4 GiB. That was not investigated.
 - The earlier sparse-versus-allocation matrix had suggested allocation. It was confounded: every arm there was a mapped 1 GiB file, so every arm collapsed to about 65/s at 16 threads, rewrites into allocated blocks of a non-sparse file included.
 
@@ -143,13 +152,45 @@ Two of the baseline runs reported two failures rather than one. Their names were
 
 So a Windows port's real design question is the durability path. Today it is three `FlushFileBuffers` per shard checkpoint on a mapped file. A port could make the page-store writes write-through, keeping a flush only where metadata changes (`set_len` growth), and verify that with a power-loss test. Or it could accept the cost and document that a Windows host checkpoints concurrently at roughly 65 flushes per second, machine-wide.
 
+## Ways around the mapped flush
+
+**Construction.** As above: a 1 GiB file, 4 KiB writes, and each step includes the write. The drive is a Kingston OM8TAP41024K1 NVMe. `Get-StorageAdvancedProperty` reports `IsDeviceCacheEnabled: True` and `IsPowerProtected: False`. `\PhysicalDisk(_Total)` write counters were sampled during each run, which shows whether a fast variant actually writes anything.
+
+| Durability step | `n` = 1 | `n` = 16 | Device writes/s during the run |
+|---|---|---|---|
+| `sync_data` (today) | 299/s, p50 3.3 ms | 65/s, p50 252 ms | 602 |
+| `NtFlushBuffersFileEx( FLUSH_FLAGS_FILE_DATA_ONLY )` | 387/s, p50 2.6 ms | 66/s | |
+| `NtFlushBuffersFileEx( FLUSH_FLAGS_NO_SYNC )` | 383/s, p50 2.6 ms | 65/s | |
+| `FlushViewOfFile` on the written 4 KiB of the read-only view | 37 547/s, p50 24 us | 328 880/s | 317 500, 4 KiB each |
+| that, then `sync_data` on a small unmapped file on the same volume | 1 150/s, p50 0.79 ms | 7 207/s, p50 2.0 ms | 7 247 |
+| the small file's `sync_data` alone, nothing written to it | 41 771/s, p50 22 us | 165 708/s | |
+| writes on a `FILE_FLAG_WRITE_THROUGH` handle | 16 238/s, p50 55 us | 68 204/s, p50 220 us | 78 790 |
+| the same, sparse, every write allocating a new cluster | 27 844/s, p50 28 us | 55 435/s | |
+
+Every variant read back with 0 stale reads through the mapping.
+
+What the table settles:
+
+- **The cost is the data flush walking the mapped section, not the device cache flush.** The two `NtFlushBuffersFileEx` flags that leave out metadata or the device flush are just as slow at 16 threads.
+- **`FlushViewOfFile` on a read-only view writes pages that `WriteFile` dirtied.** The counters show one 4 KiB device write per call. Range-limited, it never walks the rest of the mapping.
+- **A drive cache flush through another, unmapped file is cheap.** The `FlushViewOfFile` route with it beats even an unmapped file's own flush (7 207/s against 3 848/s at 16).
+- **An unproven point.** The 22 us for the small file's flush alone suggests NTFS may skip the device flush for a file with nothing dirty. A real implementation should dirty that file first (one byte), so the flush is certainly sent. A device flush covers every write that has completed, whatever file it went to, and `FlushViewOfFile` returns after its writes complete.
+
+**Neither fast route makes NTFS metadata durable.** That means the valid data length and, on a sparse file, cluster allocation. If the valid data length never reached a write, a crash makes that write read back as zeroes. So a Windows design should keep metadata off the steady path: at growth, bring the valid data length to the new end (a one-time zero-fill; the cost per GiB is in the zero-fill table), then one `FlushFileBuffers`. After that every page-store write is a pure data overwrite. The cost is that the file is fully allocated: it has no holes, and `punch` returns no space on Windows.
+
+On that basis the two candidates are:
+
+1. **Write-through page-store writes, with no flush per checkpoint.** About 4 600 times the throughput of today's flushing at 16 threads. Windows sends these as FUA writes, and NVMe must honour FUA. Whether this drive's 55 us really reaches flash is not knowable from timings: it needs a power-loss test.
+2. **Cached writes, then `FlushViewOfFile` over exactly the checkpoint's written ranges (the store knows them as `slab_writes` and the superblock), then one device flush through a dirtied small file.** About 110 times faster. It keeps cached writes, and its durability rests on documented flush primitives rather than on FUA.
+
 ## What a port would still have to do
 
-- **In `yesno-core`, the changes above as real code.** Each needs a decision rather than just the scratch version:
+- **In `yesno-core`.** Since 2026-12-03 these are real code: `try_lock`, the Windows `pid_is_live`, the positional writes, `sync_parent`, and the durability path. Still open:
   - the `LOCK` lock shape;
   - whether `pid_is_live` on Windows keeps the pid half of the liveness disjunction at all. No old Windows build without lock files exists, so the lock alone could be authoritative there;
-  - a Windows `punch` via `FSCTL_SET_ZERO_DATA`;
-  - **the durability path**: write-through page-store writes, verified by a power-loss test, or the documented cost of flushing a mapped file. See "The cause" above. This is the largest of the four.
+  - `punch` returns no space on Windows, by design: the durability path needs a file that is not sparse, and `FSCTL_SET_ZERO_DATA` deallocates only on a sparse one;
+  - a power-loss test of the durability path, and a look at ReFS and Dev Drive;
+  - **the durability path: DONE 2026-12-03** with the range flush. The module header of `store/segment.rs`, "Durability on Windows", is the design of record. With it, `yesno-core` passes 1 331 of 1 332 on Windows, and the one failure is `LOCK`. See the JOURNAL entry "The Windows page store flushes written ranges, not the file".
 - **The server-side crates, checked on the host with MSVC.**
   - The C build scripts (`ring`, `aws-lc-sys`, `zstd-sys`) built with the VS 2022 Build Tools alone, no NASM or CMake.
   - `yesno-flight` and `yesno-datafusion` type-check clean on Windows, tests included.

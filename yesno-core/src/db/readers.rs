@@ -556,45 +556,76 @@ fn slot_lock_is_held(dir: &Path, slot: usize) -> bool {
     }
     // Acquired, so it was free. Dropping `file` releases it; unlocking first
     // keeps that explicit rather than resting on the close.
-    // SAFETY: a live descriptor this function owns.
-    unsafe { libc_flock(std::os::fd::AsRawFd::as_raw_fd(&file), LOCK_UN) };
+    let _ = file.unlock();
     false
 }
 
-/// `flock( fd, LOCK_EX | LOCK_NB )`, as a bool: did we get it.
+/// An exclusive, non-blocking lock on `file`, as a bool: did we get it.
+///
+/// `std::fs::File::try_lock` since 2026-12-03. On Unix it is exactly the
+/// `flock( fd, LOCK_EX | LOCK_NB )` this file used to declare by hand, and on
+/// Windows it is `LockFileEx` over the whole file, which is likewise held by the
+/// handle: a second handle in the same process is refused, and the lock is
+/// released when its holder exits or is killed. Both properties were measured
+/// on Windows 11 before the switch ( `LTM/windows-port-feasibility.md` ).
 fn flock_exclusive_nonblocking(file: &std::fs::File) -> bool {
-    // SAFETY: `flock` takes a borrowed descriptor and an integer and writes no
-    // memory. `file` outlives the call.
-    let rc = unsafe { libc_flock(std::os::fd::AsRawFd::as_raw_fd(file), LOCK_EX | LOCK_NB) };
-    rc == 0
+    file.try_lock().is_ok()
 }
 
-// `flock` is declared here rather than through the `libc` crate, for the reason
-// the `kill` declaration below gives: `yesno-core` promises five direct
-// dependencies and `scripts/check-lean-core.sh` fails if it gains a sixth.
-//
-// **`flock` was chosen over `fcntl` byte-range locking partly for this.** Ranges
-// would have kept everything in the one `READERS` file, but they need
-// `struct flock`, whose layout is padded ( `l_type`, `l_whence`, a four-byte hole,
-// `l_start`, `l_len`, `l_pid` ) and differs across platforms — exactly the kind of
-// declaration that is silently wrong rather than loudly wrong. `flock` is two
-// integers, like `kill`. The other half of the reason is semantic and decided it
-// anyway: `flock` locks belong to the **open file description**, so two separate
-// opens in one process conflict, whereas classic `fcntl` locks are per-process and
-// a writer probing its own reader's lock would find it free and declare itself
-// dead. That is the data-losing direction, reached by using the more convenient
-// primitive.
-extern "C" {
-    #[link_name = "flock"]
-    fn libc_flock(fd: i32, operation: i32) -> i32;
+// **`flock` was chosen over `fcntl` byte-range locking, and the reason
+// survives the move to `std`.** `flock` locks belong to the **open file
+// description**, so two separate opens in one process conflict, whereas classic
+// `fcntl` locks are per-process and a writer probing its own reader's lock would
+// find it free and declare itself dead. That is the data-losing direction,
+// reached by using the more convenient primitive. `std`'s `try_lock` keeps the
+// per-description semantics on Unix ( it is `flock` ) and has the same
+// per-handle semantics on Windows. Until 2026-12-03 `flock` was hand-declared
+// here, to keep `yesno-core` at five direct dependencies; `std` needs no
+// declaration at all, and no `unsafe`.
+
+/// Whether `pid` names a running process, as far as this process can tell.
+///
+/// On Windows: `OpenProcess` refusing with `ERROR_INVALID_PARAMETER` means no
+/// such process. Any other refusal, typically access denied for another user's
+/// process, answers **live**, for the reason `kill`'s `EPERM` does below: it
+/// proves the process exists. A process that has exited but whose handle is
+/// still held somewhere opens successfully, so the exit code decides.
+#[cfg(windows)]
+fn pid_is_live(pid: u64) -> bool {
+    if pid == 0 || pid > u32::MAX as u64 {
+        return false;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    const STILL_ACTIVE: u32 = 259;
+    // SAFETY: `OpenProcess` takes integers and returns a handle or null;
+    // `GetLastError` reads this thread's error; `GetExitCodeProcess` writes one
+    // `u32` through a pointer to a local that outlives the call; and the handle
+    // is closed exactly once, on the only path that obtained one.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
+        if handle.is_null() {
+            return GetLastError() != ERROR_INVALID_PARAMETER;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        CloseHandle(handle);
+        ok == 0 || code == STILL_ACTIVE
+    }
 }
 
-// LOCK_SH 1, LOCK_EX 2, LOCK_NB 4, LOCK_UN 8 -- the same values on Linux, Darwin
-// and the BSDs.
-const LOCK_EX: i32 = 2;
-const LOCK_NB: i32 = 4;
-const LOCK_UN: i32 = 8;
+// Declared here rather than taking a `windows-sys` dependency, for the same
+// reason as `kill` below: `yesno-core` promises five direct dependencies.
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
+    fn GetExitCodeProcess(process: *mut core::ffi::c_void, code: *mut u32) -> i32;
+    fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    fn GetLastError() -> u32;
+}
 
+#[cfg(unix)]
 fn pid_is_live(pid: u64) -> bool {
     if pid == 0 || pid > i32::MAX as u64 {
         return false;
@@ -608,6 +639,7 @@ fn pid_is_live(pid: u64) -> bool {
 // Declared here rather than taking a `libc` dependency. `yesno-core` has five
 // direct dependencies and a CI job that fails if it gains a sixth; `kill` is two
 // lines of `extern "C"` and this is the only place the crate needs it.
+#[cfg(unix)]
 extern "C" {
     #[link_name = "kill"]
     fn libc_kill(pid: i32, sig: i32) -> i32;
@@ -621,6 +653,7 @@ extern "C" {
 // names as supported in two places. Found 2026-09-18 by building on an actual
 // Intel Mac; no Linux CI job could have caught it, and neither could a
 // cross-*compile*, because the symbol resolves at link time.
+#[cfg(unix)]
 extern "C" {
     #[cfg_attr(
         any(target_os = "linux", target_os = "android"),
@@ -639,6 +672,7 @@ extern "C" {
     fn errno_location() -> *mut i32;
 }
 
+#[cfg(unix)]
 fn is_eperm() -> bool {
     // EPERM is 1 on every platform this crate targets -- glibc, musl and Darwin
     // all agree on the *value*, which is why only the accessor's name above
