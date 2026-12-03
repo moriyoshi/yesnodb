@@ -24,8 +24,10 @@ byte-compatible with the portable Roaring format.
 
 Enable the optional `tracing` feature to emit structured spans for database
 open and recovery, commits, replica WAL apply, checkpoints, and verification.
-The feature is off by default so the crate keeps its five-dependency baseline;
-applications provide the subscriber. Spans expose operation metadata and
+The feature is off by default so the crate keeps its five-dependency baseline,
+not counting the workspace's own dependency-free
+[`yesno-platform`](../yesno-platform/README.md), which holds the
+operating-system calls; applications provide the subscriber. Spans expose operation metadata and
 counts, never keys, ordinals, expressions, or payloads.
 
 ## Try it

@@ -1,0 +1,19 @@
+[package]
+name = "yesno-platform"
+description = "The operating-system calls yesno-core needs and std does not offer, behind a safe interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# No dependencies, ever. `yesno-core` depends on this crate, and
+# `scripts/check-lean-core.sh` holds the core to five third-party dependencies
+# by excluding this crate from the count **on the condition that it has none of
+# its own**. The foreign functions are declared by hand instead of through
+# `libc` or `windows-sys`, each next to the reasoning for it.
+[dependencies]
+
+[dev-dependencies]
+memmap2.workspace = true
+proptest.workspace = true

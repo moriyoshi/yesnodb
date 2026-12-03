@@ -184,6 +184,13 @@ yesno/
       fuzz_targets/
         decode_container.rs     # decode must Err or validate, never panic
         roaring_import.rs       # the whole-file import boundary
+  yesno-platform/               # the operating-system calls yesno-core needs and std does
+                                #   not offer, behind a safe interface: the page store's
+                                #   file ( positional write, growth, hole punch, and the
+                                #   Windows range flush ), the database lock, process
+                                #   liveness, directory sync. Every Windows call lives
+                                #   here. No dependencies, which is the condition under
+                                #   which the lean-core budget does not count it.
   yesno-arrow/                  # masks, RecordBatch streams, the S4 container dump
   yesno-opencl/                 # batched bitmap intersection counts offloaded to a
                                 #   device, admitted by residency. Implements

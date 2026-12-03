@@ -475,11 +475,6 @@ fn parse_start_time(stat: &str) -> Option<u64> {
         .ok()
 }
 
-/// Whether a pid names a live process.
-///
-/// `kill(pid, 0)` rather than a `/proc` lookup: it is one syscall, it is
-/// portable across the platforms this crate supports, and `EPERM` — a process
-/// this user may not signal — correctly reads as *alive*.
 /// Directory holding one lock file per claimed slot, beside `READERS`.
 ///
 /// A subdirectory rather than `READERS.<slot>.lock` beside the registry, so a
@@ -585,100 +580,16 @@ fn flock_exclusive_nonblocking(file: &std::fs::File) -> bool {
 
 /// Whether `pid` names a running process, as far as this process can tell.
 ///
-/// On Windows: `OpenProcess` refusing with `ERROR_INVALID_PARAMETER` means no
-/// such process. Any other refusal, typically access denied for another user's
-/// process, answers **live**, for the reason `kill`'s `EPERM` does below: it
-/// proves the process exists. A process that has exited but whose handle is
-/// still held somewhere opens successfully, so the exit code decides.
-#[cfg(windows)]
+/// `yesno_platform::process::is_live`, which resolves every ambiguity toward
+/// "live" for the reason this module's header gives. On Unix that is
+/// `kill( pid, 0 )` rather than a `/proc` lookup: it is one syscall, it is
+/// portable across the platforms this crate supports, and `EPERM` -- a process
+/// this user may not signal -- correctly reads as *alive*. Until 2026-12-04 this
+/// module declared `kill`, the `errno` accessor, and on Windows `OpenProcess`,
+/// `GetExitCodeProcess` and `CloseHandle` itself, each call in an `unsafe`
+/// block. The `errno` accessor needed no replacement at all: `std` reads it.
 fn pid_is_live(pid: u64) -> bool {
-    if pid == 0 || pid > u32::MAX as u64 {
-        return false;
-    }
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const ERROR_INVALID_PARAMETER: u32 = 87;
-    const STILL_ACTIVE: u32 = 259;
-    // SAFETY: `OpenProcess` takes integers and returns a handle or null;
-    // `GetLastError` reads this thread's error; `GetExitCodeProcess` writes one
-    // `u32` through a pointer to a local that outlives the call; and the handle
-    // is closed exactly once, on the only path that obtained one.
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
-        if handle.is_null() {
-            return GetLastError() != ERROR_INVALID_PARAMETER;
-        }
-        let mut code = 0u32;
-        let ok = GetExitCodeProcess(handle, &mut code);
-        CloseHandle(handle);
-        ok == 0 || code == STILL_ACTIVE
-    }
-}
-
-// Declared here rather than taking a `windows-sys` dependency, for the same
-// reason as `kill` below: `yesno-core` promises five direct dependencies.
-#[cfg(windows)]
-#[link(name = "kernel32")]
-extern "system" {
-    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
-    fn GetExitCodeProcess(process: *mut core::ffi::c_void, code: *mut u32) -> i32;
-    fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
-    fn GetLastError() -> u32;
-}
-
-#[cfg(unix)]
-fn pid_is_live(pid: u64) -> bool {
-    if pid == 0 || pid > i32::MAX as u64 {
-        return false;
-    }
-    // SAFETY: `kill` with signal 0 performs error checking only and sends
-    // nothing. It cannot affect the target process.
-    let rc = unsafe { libc_kill(pid as i32, 0) };
-    rc == 0 || is_eperm()
-}
-
-// Declared here rather than taking a `libc` dependency. `yesno-core` has five
-// direct dependencies and a CI job that fails if it gains a sixth; `kill` is two
-// lines of `extern "C"` and this is the only place the crate needs it.
-#[cfg(unix)]
-extern "C" {
-    #[link_name = "kill"]
-    fn libc_kill(pid: i32, sig: i32) -> i32;
-}
-
-// `errno` is a thread-local behind an accessor function on every modern libc,
-// but the accessor's **name** is not standardized: glibc and musl export
-// `__errno_location`, Darwin and the BSDs export `__error`. Hardcoding the
-// glibc name made `yesno-core` fail to *link* on macOS -- `Undefined symbols
-// for architecture x86_64: ___errno_location` -- for a platform README.md
-// names as supported in two places. Found 2026-09-18 by building on an actual
-// Intel Mac; no Linux CI job could have caught it, and neither could a
-// cross-*compile*, because the symbol resolves at link time.
-#[cfg(unix)]
-extern "C" {
-    #[cfg_attr(
-        any(target_os = "linux", target_os = "android"),
-        link_name = "__errno_location"
-    )]
-    #[cfg_attr(
-        any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "dragonfly"
-        ),
-        link_name = "__error"
-    )]
-    fn errno_location() -> *mut i32;
-}
-
-#[cfg(unix)]
-fn is_eperm() -> bool {
-    // EPERM is 1 on every platform this crate targets -- glibc, musl and Darwin
-    // all agree on the *value*, which is why only the accessor's name above
-    // needed splitting.
-    // SAFETY: the accessor returns a pointer to this thread's errno.
-    unsafe { *errno_location() == 1 }
+    yesno_platform::process::is_live(pid)
 }
 
 fn read_u64(map: &[u8], off: usize) -> u64 {
@@ -767,13 +678,7 @@ mod tests {
         }
         // Forge a slot held by a pid that does not exist. Not pid 1, which is
         // always alive.
-        let path = d.join("READERS");
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .unwrap();
-        let mut map = unsafe { memmap2::MmapMut::map_mut(&file) }.unwrap();
+        let mut map = forge(&d);
         write_u64(&mut map, 0, i32::MAX as u64 - 1);
         write_u64(&mut map, 8, 42);
         write_u64(&mut map, 16, 42);
@@ -799,15 +704,46 @@ mod tests {
         assert!(!pid_is_live(u64::MAX));
     }
 
-    /// Map the registry for forging. Only sound in tests, where the file is
-    /// this test's own and nothing else is mapping it.
-    fn forge(dir: &std::path::Path) -> memmap2::MmapMut {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(dir.join("READERS"))
-            .unwrap();
-        unsafe { memmap2::MmapMut::map_mut(&file) }.unwrap()
+    /// The registry's bytes, for forging: a copy, written back in place by
+    /// [`Forged::flush`].
+    ///
+    /// A writable mapping until 2026-12-04, which needed `unsafe` and a
+    /// comment arguing it was sound only because nothing else mapped the file
+    /// -- not true while a test holds a registration. A positional write is
+    /// coherent with the registry's own mapping, which the page store already
+    /// relies on, and it never changes the length, so a live mapping cannot
+    /// fault. Between `forge` and `flush` the tests only edit the copy.
+    fn forge(dir: &std::path::Path) -> Forged {
+        let path = dir.join("READERS");
+        Forged {
+            bytes: std::fs::read(&path).unwrap(),
+            path,
+        }
+    }
+
+    struct Forged {
+        path: std::path::PathBuf,
+        bytes: Vec<u8>,
+    }
+
+    impl Forged {
+        fn flush(&self) -> std::io::Result<()> {
+            let file = std::fs::OpenOptions::new().write(true).open(&self.path)?;
+            yesno_platform::fs::write_all_at(&file, &self.bytes, 0)
+        }
+    }
+
+    impl std::ops::Deref for Forged {
+        type Target = [u8];
+        fn deref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+
+    impl std::ops::DerefMut for Forged {
+        fn deref_mut(&mut self) -> &mut [u8] {
+            &mut self.bytes
+        }
     }
 
     fn ident_entry(map: &[u8], slot: usize) -> (u64, u64) {
@@ -1001,13 +937,13 @@ mod tests {
             .open(&path)
             .unwrap();
         file.set_len(FILE_BYTES as u64).unwrap();
-        let mut map = unsafe { memmap2::MmapMut::map_mut(&file) }.unwrap();
+        drop(file);
+        let mut map = forge(&d);
         write_u64(&mut map, 0, std::process::id() as u64);
         write_u64(&mut map, 8, 3);
         write_u64(&mut map, 16, 4);
         map.flush().unwrap();
         drop(map);
-        drop(file);
 
         assert!(!ident_ok(&forge(&d)));
         assert_eq!(

@@ -278,6 +278,7 @@ dependencies = [
  "crc32c",
  "memmap2",
  "thiserror",
+ "yesno-platform",
 ]
 
 [[package]]
@@ -288,6 +289,10 @@ dependencies = [
  "yesno-core",
  "yesno-wire",
 ]
+
+[[package]]
+name = "yesno-platform"
+version = "0.1.0"
 
 [[package]]
 name = "yesno-wire"

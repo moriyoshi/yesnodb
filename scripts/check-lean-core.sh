@@ -35,10 +35,27 @@ MAX_TOTAL=36
 
 # `-e normal` excludes dev-dependencies, so `roaring`, `proptest` and `criterion`
 # do not move the number the README's claim is about.
-direct=$(cargo tree -p yesno-core --depth 1 -e normal | tail -n +2 | wc -l) || exit 1
-total=$(cargo tree -p yesno-core -e normal | wc -l) || exit 1
+#
+# # `yesno-platform` is not counted, on one condition
+#
+# Since 2026-12-04 the operating-system calls the core makes beyond mapping a
+# file live in the workspace's own `yesno-platform` crate, which the core
+# depends on. It is first-party code moved out of the core, not a crate the core
+# reached for, so it does not count -- **provided it has no dependencies of its
+# own**, which is checked below. A dependency added there would reach the core
+# exactly as one added to the core would, so it fails here rather than slipping
+# past a count that skips the line it hangs from.
+PLATFORM='yesno-platform v'
+direct=$(cargo tree -p yesno-core --depth 1 -e normal | tail -n +2 | grep -cv "$PLATFORM") || exit 1
+total=$(cargo tree -p yesno-core -e normal | grep -cv "$PLATFORM") || exit 1
+platform_deps=$(cargo tree -p yesno-platform --depth 1 -e normal | tail -n +2 | wc -l) || exit 1
 
 status=0
+if (( platform_deps > 0 )); then
+    echo "yesno-platform gained dependencies; the core's budget exempts it only while it has none"
+    cargo tree -p yesno-platform --depth 1 -e normal | tail -n +2
+    status=1
+fi
 echo "direct=$direct (max $MAX_DIRECT)  total=$total (max $MAX_TOTAL)"
 if (( direct > MAX_DIRECT )); then
     echo "direct dependencies grew past $MAX_DIRECT"

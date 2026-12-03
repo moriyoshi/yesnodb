@@ -659,101 +659,17 @@ const LOCK_ATTEMPTS: u32 = 10;
 /// Paired with [`LOCK_ATTEMPTS`]; read its rationale before changing either.
 const LOCK_RETRY_GAP: std::time::Duration = std::time::Duration::from_millis(5);
 
-/// The database lock: `File::try_lock`, except on Windows.
+/// The database lock: `yesno_platform::lock::try_lock_exclusive`.
 ///
-/// **On Windows a lock is mandatory**, and `std`'s `try_lock` locks the whole
-/// file, so while a database is open no other process could even *read* `LOCK`.
-/// That broke every plain copy of an open data directory, which is what a crash
-/// image or a cold backup tool takes. So on Windows the lock covers **one byte
-/// at offset 2^63 - 1**, far past the 8-byte epoch, which stays readable and
-/// copyable. Measured on Windows 11 before the switch: a second handle in the same
-/// process is refused, another process's lock is seen, and the lock is free the
-/// moment its holder unlocks, drops the handle, or is killed. Those are the
-/// properties `flock` gives on Unix, where nothing changes.
-///
-/// A whole-file lock overlaps that byte, so `std`'s `try_lock` on `LOCK` still
-/// sees an open database as held. The tests that probe the lock that way are
-/// unchanged.
+/// On Unix that is `File::try_lock`. **On Windows a lock is mandatory**, so it
+/// locks one byte far past the end of `LOCK` instead of the whole file, and the
+/// epoch stays readable and copyable while the database is open; the platform
+/// crate records why and what was measured. A held lock is `WouldBlock` on
+/// both, which `acquire_lock` reports as `AlreadyOpen`. A whole-file lock
+/// overlaps that byte, so `std`'s `try_lock` on `LOCK` still sees an open
+/// database as held, and the tests that probe the lock that way are unchanged.
 fn try_lock_database(file: &std::fs::File) -> std::result::Result<(), std::fs::TryLockError> {
-    #[cfg(windows)]
-    {
-        lock_past_end::try_lock(file)
-    }
-    #[cfg(not(windows))]
-    {
-        file.try_lock()
-    }
-}
-
-#[cfg(windows)]
-mod lock_past_end {
-    use std::os::windows::io::AsRawHandle;
-
-    #[repr(C)]
-    struct Overlapped {
-        internal: usize,
-        internal_high: usize,
-        offset: u32,
-        offset_high: u32,
-        event: *mut core::ffi::c_void,
-    }
-
-    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x1;
-    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x2;
-    /// What `LockFileEx` reports for a range someone else holds. `std` maps it
-    /// to `WouldBlock` for its own `try_lock`, and so must this, or a held
-    /// database is reported as `LockUnavailable` instead of `AlreadyOpen`.
-    const ERROR_LOCK_VIOLATION: i32 = 33;
-
-    pub(super) fn try_lock(file: &std::fs::File) -> Result<(), std::fs::TryLockError> {
-        // Offset 2^63 - 1, length 1.
-        let mut overlapped = Overlapped {
-            internal: 0,
-            internal_high: 0,
-            offset: u32::MAX,
-            offset_high: 0x7fff_ffff,
-            event: std::ptr::null_mut(),
-        };
-        // SAFETY: the handle is `file`'s, which outlives the call; the
-        // `OVERLAPPED` is a local that outlives it too, and the call is
-        // synchronous, because the file was not opened for overlapped I/O and
-        // `LOCKFILE_FAIL_IMMEDIATELY` never waits.
-        let ok = unsafe {
-            LockFileEx(
-                file.as_raw_handle(),
-                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-                0,
-                1,
-                0,
-                &mut overlapped,
-            )
-        };
-        if ok != 0 {
-            return Ok(());
-        }
-        let error = std::io::Error::last_os_error();
-        Err(if error.raw_os_error() == Some(ERROR_LOCK_VIOLATION) {
-            std::fs::TryLockError::WouldBlock
-        } else {
-            std::fs::TryLockError::Error(error)
-        })
-    }
-
-    // Declared here rather than taking a `windows-sys` dependency: `yesno-core`
-    // promises five direct dependencies (`db/readers.rs` gives the history).
-    // Released by closing the handle, which is how `acquire_lock`'s caller
-    // releases it, so `UnlockFileEx` is not needed.
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn LockFileEx(
-            file: *mut core::ffi::c_void,
-            flags: u32,
-            reserved: u32,
-            len_low: u32,
-            len_high: u32,
-            overlapped: *mut Overlapped,
-        ) -> i32;
-    }
+    yesno_platform::lock::try_lock_exclusive(file)
 }
 
 /// Take the database's exclusive lock and return it with this open's epoch.

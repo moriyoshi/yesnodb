@@ -25,7 +25,9 @@ rust_library(
     crate_name = "yesno_core",
     edition = "2021",
     version = "0.1.0",
-    deps = all_crate_deps(normal = True) + select({
+    # `all_crate_deps` lists third-party crates only; a workspace member is
+    # named directly, as `//yesno-flight` names this crate.
+    deps = all_crate_deps(normal = True) + ["//yesno-platform:yesno_platform"] + select({
         "//:jit_enabled": [
             "@crates//:cranelift-codegen",
             "@crates//:cranelift-frontend",

@@ -1,0 +1,21 @@
+"""`yesno-platform` as a Bazel target.
+
+It exists here for the same reason `//yesno-core` does: `yesno-core` depends
+on it, and Bazel builds `yesno-core` for the crates that link it. No
+`all_crate_deps()`, because the crate has no dependencies, and no test target:
+its tests are cargo's, like `yesno-core`'s.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "yesno_platform",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "yesno_platform",
+    edition = "2021",
+    version = "0.1.0",
+)

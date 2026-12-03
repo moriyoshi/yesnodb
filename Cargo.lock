@@ -7683,6 +7683,7 @@ dependencies = [
  "roaring",
  "thiserror",
  "tracing",
+ "yesno-platform",
 ]
 
 [[package]]
@@ -7787,6 +7788,14 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "yesno-server",
+]
+
+[[package]]
+name = "yesno-platform"
+version = "0.1.0"
+dependencies = [
+ "memmap2",
+ "proptest",
 ]
 
 [[package]]

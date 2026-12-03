@@ -11,6 +11,9 @@ repository.workspace = true
 default = []
 # Keep the default core at its five-dependency budget. Tracing and Cranelift
 # execution are opt-in; neither enters the default dependency graph.
+# `yesno-platform` is the workspace's own operating-system layer and has no
+# dependencies of its own; `scripts/check-lean-core.sh` exempts it on exactly
+# that condition.
 tracing = ["dep:tracing"]
 jit = ["dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "dep:cranelift-module", "dep:cranelift-native"]
 
@@ -20,6 +23,7 @@ bytemuck.workspace = true
 thiserror.workspace = true
 crc32c.workspace = true
 memmap2.workspace = true
+yesno-platform.workspace = true
 tracing = { workspace = true, optional = true }
 cranelift-codegen = { workspace = true, optional = true }
 cranelift-frontend = { workspace = true, optional = true }

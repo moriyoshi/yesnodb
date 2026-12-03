@@ -190,7 +190,7 @@ On that basis the two candidates are:
   - whether `pid_is_live` on Windows keeps the pid half of the liveness disjunction at all. No old Windows build without lock files exists, so the lock alone could be authoritative there;
   - `punch` returns no space on Windows, by design: the durability path needs a file that is not sparse, and `FSCTL_SET_ZERO_DATA` deallocates only on a sparse one;
   - a power-loss test of the durability path, and a look at ReFS and Dev Drive;
-  - **the durability path: DONE 2026-12-03** with the range flush. The module header of `store/segment.rs`, "Durability on Windows", is the design of record. With it, `yesno-core` passes 1 331 of 1 332 on Windows, and the one failure is `LOCK`. See the JOURNAL entry "The Windows page store flushes written ranges, not the file".
+  - **the durability path: DONE 2026-12-03** with the range flush. The module header of `store/segment.rs`, "Durability on Windows", was the design of record until 2026-12-04, when the code and the header moved to `yesno-platform/src/store_file/mod.rs`; see "Where the Windows code lives" below. With it, `yesno-core` passes 1 331 of 1 332 on Windows, and the one failure is `LOCK`. See the JOURNAL entry "The Windows page store flushes written ranges, not the file".
 - **The server-side crates, checked on the host with MSVC.**
   - The C build scripts (`ring`, `aws-lc-sys`, `zstd-sys`) built with the VS 2022 Build Tools alone, no NASM or CMake.
   - `yesno-flight` and `yesno-datafusion` type-check clean on Windows, tests included.
@@ -215,3 +215,15 @@ On that basis the two candidates are:
   - the `0o600` checks on secret files (ACLs);
   - the LVM and EBS snapshot providers.
 - **A Windows CI job** would have caught none of the above until now, as the 2026-09-18 macOS link failure shows. A type-check does not link, so the hand-declared `extern "C"` symbols resolve only when a test binary is built on the target.
+
+## Where the Windows code lives ( 2026-12-04 )
+
+Every Windows call, and every Unix call `std` does not offer, is in the `yesno-platform` crate, at the maintainer's request that the Windows compatibility part live in one crate and that `yesno-core` keep no `unsafe` it does not really need. The module paths above ( `db/readers.rs`, `store/segment.rs`, `wal/writer.rs`, `db/mod.rs` ) describe where each piece was written; today:
+
+- `yesno_platform::StoreFile`: the page store's file, with the range flush ( `store_file/range_flush.rs` ), hole punching and growth. The store hands it its segments through the `unsafe trait MappedViews`.
+- `yesno_platform::lock::try_lock_exclusive`: the one-byte `LockFileEx` lock on `LOCK`.
+- `yesno_platform::process::is_live`: `OpenProcess` / `kill`.
+- `yesno_platform::fs`: the positional write and the directory sync with `FILE_FLAG_BACKUP_SEMANTICS`.
+
+The three Windows durability tests moved with the code and run over a whole-file mapping instead of segments. The crate has no dependencies; `scripts/check-lean-core.sh` exempts it from the core's budget only while that holds.
+

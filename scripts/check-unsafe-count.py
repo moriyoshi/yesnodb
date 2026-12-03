@@ -53,7 +53,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TODO = ROOT / ".agents" / "docs" / "TODO.md"
-SRC = ROOT / "yesno-core" / "src"
+# `yesno-platform` holds the operating-system calls that `yesno-core` itself
+# held until 2026-12-04. Moving them out of the core did not make MIRI able to
+# run them -- arbitrary FFI is outside it wherever it lives -- so the entry's
+# surface is both trees.
+SRCS = [ROOT / "yesno-core" / "src", ROOT / "yesno-platform" / "src"]
 
 # The sentence this verifies. Deliberately anchored on the entry's slug so a
 # rewrite that drops the numbers fails loudly rather than silently passing.
@@ -71,7 +75,7 @@ def count() -> tuple[int, int, dict[str, int]]:
     blocks = 0
     fns = 0
     per_file: dict[str, int] = {}
-    for path in sorted(SRC.rglob("*.rs")):
+    for path in sorted(p for src in SRCS for p in src.rglob("*.rs")):
         n = 0
         for line in path.read_text().splitlines():
             if line.lstrip().startswith("//"):

@@ -8015,3 +8015,82 @@ held: `Err` 33"; restored, it passes.
 - `unsafe`: one new block, `db/mod.rs`'s first, so 95 blocks across ten
   files. Its SAFETY comment covers the handle, the `OVERLAPPED` local, and why
   the call is synchronous.
+
+## 2026-12-04 -- The operating-system calls move to yesno-platform, and the move was unsound at first
+
+The maintainer asked for the Windows compatibility part to live in one crate,
+and for `yesno-core` to keep no `unsafe` it does not really need. The new
+`yesno-platform` crate now holds every call `yesno-core` made besides mapping
+a file: the page store's file (`StoreFile`, with the Windows range flush), the
+database lock, process liveness, the positional write and the directory sync.
+The Unix calls moved too (`kill`, `fallocate`), since they are the same layer.
+`yesno-core` has no `cfg(windows)` or `cfg(unix)` left outside tests, and its
+remaining `unsafe` is file mappings (two in `store/segment.rs`, two in
+`db/readers.rs`), SIMD intrinsics and JIT calls. Those are the design rather
+than a platform shim, so they stay.
+
+- The `errno` accessor needed no replacement: `std::io::Error::last_os_error`
+  reads it, so its hand declaration and the macOS link failure it once caused
+  are gone.
+- `db/readers.rs`'s three test-only writable mappings became positional writes
+  of a copy (`Forged`). Their comment had argued soundness from "nothing else
+  maps the file", which was false while a test held a registration.
+- The orphaned doc paragraph about `kill( pid, 0 )` in `db/readers.rs`, which
+  had been attached to `LOCKS_DIR`, is now part of `pid_is_live`'s comment.
+- `sync_parent` on Unix used `path.parent().unwrap_or(".")`, which gives an
+  empty path for a bare file name, and `File::open("")` fails. The shared
+  `fs::sync_parent_dir` maps an empty parent to `.`, as the Windows arm
+  already did.
+
+**The first version of the crate's API was unsound, and the maintainer saw
+it before I did.** Four problems, all fixed before anything was committed:
+
+1. `MappedViews::view_at` returned `&[u8]` over a whole 1 GiB segment, and the
+   range flush held it across `FlushViewOfFile` while other threads `pwrite`
+   into the same segment. That is a shared reference to bytes being mutated.
+   A view is now raw (`View { offset, ptr, len }`); the flush needs addresses,
+   not a slice.
+2. `flush_view` was a safe function taking any slice, justified by the claim
+   that Windows rejects an address that is not a view. That was never measured.
+   It is now an `unsafe fn` whose caller must name a live view, and
+   `MappedViews` is an `unsafe trait` whose contract is that every view is a
+   live mapping **of this file**. The second half is about durability, not
+   memory: a view of another file would make `sync` report success for writes
+   it never flushed.
+3. `StoreFile::file()` handed out `&File`, and safe code can shrink a file
+   through one (`set_len`) under live mappings, or write past the Windows
+   bookkeeping. It is gone. The store maps the file through `AsRawFd` /
+   `AsRawHandle`, which safe code cannot write through. Not `AsFd`, because a
+   `BorrowedFd` can be cloned into an owned `File` in safe code.
+4. `grow` compared the length and then called `set_len` without a lock. Two
+   concurrent growths could apply their lengths in reverse order and shrink
+   the file. A mutex now serializes them. `concurrent_growth_never_shrinks` has
+   8 threads × 2000 growths; with the lock removed it failed 5 runs of 5.
+
+Where the obligation now sits: mapping the file is the caller's `unsafe`, and
+`StoreFile::write_all_at` is one of the things that can change mapped bytes.
+So the store's `SAFETY` comment at its `map` call now names its own writes and
+the invariant (I2) that keeps them off published bytes, alongside I6 and the
+local-filesystem rule. That obligation was always there; it had been argued
+only for other processes.
+
+- New `unsafe`: `unsafe impl MappedViews for Published` in `store/segment.rs`.
+  `published_views_are_exactly_the_segments_that_contain_each_offset` checks
+  base, address and length for each offset, across two segments. It fails
+  when the impl reports base 0. Counts: 93 blocks across thirteen files and
+  38 `unsafe fn`, over both crates; `check-unsafe-count.py` now counts
+  `yesno-platform/src` as well.
+- The three Windows durability tests moved with the code. They now run over a
+  whole-file mapping, not segments.
+- `scripts/check-lean-core.sh` no longer counts `yesno-platform` toward the
+  core's budget of 5 direct and 36 total. The exemption holds only while the
+  crate itself has no normal dependencies, and the script checks that. When a
+  dependency was added to the crate as a test, the script failed on both the
+  new check and the total.
+- Bazel: `//yesno-platform:yesno_platform`, a dependency of `//yesno-core`,
+  and a repinned `MODULE.bazel.lock`. The repin wrote `CARGO_BAZEL_REPIN: "1"`
+  into the lock's environment record. A second `--lockfile_mode=update`
+  without the variable normalized it to `null`, and `--lockfile_mode=error`
+  then accepted the lock.
+- Windows (`vienne.local`): `yesno-platform` and `yesno-core` pass 1 317 of
+  1 317. That is the core's 1 305 plus the platform crate's 12.
