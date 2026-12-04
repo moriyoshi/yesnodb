@@ -8215,3 +8215,44 @@ deliberate and commented on both sides:
 Verified: `check-gate-parity.py` passes, the eight-crate cross-check passes
 from Linux, `bash -n scripts/gate.sh` passes. The widened job has not run on
 GitHub yet.
+
+## 2026-12-04 -- `the_log_stays_bounded_when_checkpoints_are_rare` failed once on CI, cause not found
+
+Release run 47348114214 ( `76739a8`, a CI-only commit ) passed the widened
+`windows` job and failed `tests (workspace)` on Linux, in
+`yesno-core/tests/concurrency.rs`:
+
+```text
+  205 commits, 8 rare checkpoints, peak log 19200 bytes
+  log peaked at 19200 bytes for 205 commits, which is most of the whole history
+```
+
+It is the first failure of this test in the CI history that `gh` still lists.
+No Rust code changed in that commit.
+
+**The numbers.** One single-value insert costs 120 log bytes, measured with
+a scratch probe ( `.agents-workspace/tmp/walsize-probe/` ), not the ~72 the test's
+comment assumes. So 205 commits are ~24 600 bytes of history, the peak held
+**78%** of it, and the assertion ( `written * 40` ) allows 33%. Three local
+runs here: 473-493 commits, peaks 8 040-8 640 bytes, about 14%.
+
+**Not explained yet, and the first explanation was wrong.** The first reading
+was that `GroupCommit::rotate_and_reclaim_if_quiet` skips the cut whenever a
+writer appended during the checkpoint, and that on a slow host no checkpoint is
+ever quiet. That cannot be it. A commit appends under the shard's `write`
+lock, and `Db::checkpoint` holds that same lock from the memtable snapshot
+through the rotate, so the "quiet" comparison should always hold and every
+checkpoint seals its shard's active generation. What a checkpoint keeps is the
+newest sealed generation when a commit was appended but not yet visible at the
+snapshot ( `wal_replay_lsn` below its end ), plus whatever arrived since: about
+one interval, which is the ~15% measured here.
+
+**Not reproduced.** The test alone, the whole `concurrency` binary, pinned to
+one or two CPUs, and with 2-10 ms injected into every `fsync` and `fdatasync`
+( `strace -e inject=...:delay_exit=` ): 17 runs, peaks 6 000-8 640 bytes over
+321-524 commits, never above ~16% of history. The CI run is unlike all of
+them in one respect, a commit count of 205 against 321 or more, so that host
+was slower in some way these simulations do not capture.
+
+So the test's bound is not to be loosened: it pins the property that failed,
+and how the log came to hold 78% of the history on that runner is open.
