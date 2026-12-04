@@ -8175,3 +8175,43 @@ shards were not measured. Figures and construction are in
 Verified on vienne: Windows clippy clean, `yesno-core` and `yesno-platform`
 1 319 of 1 319 across 25 binaries, with the whole suite's peak disk at
 1.52 GB.
+
+## 2026-12-04 -- The Windows CI job went green, then widened from two crates to nine
+
+The second run of the `windows` job, in release run 47302164683 on
+`62ec86d`, passed: clippy clean, 1 319 of 1 319 tests across 25 binaries. The
+whole release run passed with it, so the 8 MiB segment fix did what the
+previous entry said it would.
+
+The job then covered two crates out of fifteen, and the TODO said to widen
+`-p` "as the server crates are ported". That wording assumed that only
+`yesno-core` and `yesno-platform` built for Windows. A cross-check of every
+workspace crate from Linux ( `cargo clippy -p <crate> --target
+x86_64-pc-windows-msvc --all-targets --all-features -- -D warnings` ) sorted
+them:
+
+- clean: `yesno-arrow`, `yesno-wire`, `yesno-eval`, `yesno-opencl`,
+  `yesno-flight`, `yesno-tantivy`, besides the two already covered;
+- not checkable from Linux: `yesno-datafusion`, whose `zstd-sys` build script
+  compiles C for the target with no MSVC here;
+- real Unix-only code: `yesno-channel`, `yesno-plugin`, `yesno-server-utils`
+  ( `std::os::unix` ), and `yesno-server`, `yesno-operator` and `yesno-e2e`
+  on top of them.
+
+On `vienne.local`, at an archive of `62ec86d`, the exact commands the widened
+job runs passed for all nine crates: clippy clean, and 1 605 of 1 605 tests
+across 61 binaries, from a cold target directory in 89 s plus 343 s.
+
+So the job and the gate's cross-check now list them. Two asymmetries are
+deliberate and commented on both sides:
+
+- `yesno-datafusion` is in CI's lines and not in `gate.sh`'s, for the build
+  script above. `check-gate-parity.py` compares flags, not `-p` values, so it
+  neither catches nor objects to this; the comments are the record.
+- The job's timeout went from 45 to 60 minutes. The two-crate job took 13
+  minutes on the 4-vCPU runner, and the widened build is several times
+  larger; a timeout would block a release the same way a failure does.
+
+Verified: `check-gate-parity.py` passes, the eight-crate cross-check passes
+from Linux, `bash -n scripts/gate.sh` passes. The widened job has not run on
+GitHub yet.

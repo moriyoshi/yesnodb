@@ -214,6 +214,7 @@ On that basis the two candidates are:
   - `SIGHUP` certificate reload (no signal on Windows; a control RPC or a file watch instead);
   - the `0o600` checks on secret files (ACLs);
   - the LVM and EBS snapshot providers.
+- **The library crates, measured together ( 2026-12-04 ).** Every workspace crate that does not reach `yesno-channel` builds and passes on Windows: `yesno-platform`, `yesno-core`, `yesno-arrow`, `yesno-wire`, `yesno-eval`, `yesno-opencl`, `yesno-flight`, `yesno-tantivy` and `yesno-datafusion`, **1 605 of 1 605** tests across 61 binaries on `vienne.local` at `62ec86d`, with Windows clippy clean under `--all-targets --all-features`. From a cold target directory on that 16-thread host, clippy took 89 s and the tests 343 s. CI's `windows` job runs these nine. From Linux, eight of them cross-check; `yesno-datafusion` does not, because `zstd-sys`'s build script compiles C for the target.
 - **A Windows CI job** would have caught none of the above until now, as the 2026-09-18 macOS link failure shows. A type-check does not link, so the hand-declared `extern "C"` symbols resolve only when a test binary is built on the target.
 
 ## Where the Windows code lives ( 2026-12-04 )

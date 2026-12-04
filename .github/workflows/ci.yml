@@ -453,22 +453,34 @@ jobs:
         run: cargo +1.100 check --manifest-path yesno-c/Cargo.toml --all-targets
 
   windows:
-    name: windows (yesno-core and yesno-platform)
+    name: windows (the ported crates)
     # Added 2026-12-04. `yesno-core` and `yesno-platform` pass every test on
     # Windows 11 NTFS, and until this job the only place that was true was one
     # developer host. Everything Windows-only -- the range flush that makes the
     # page store durable there, the `LOCK` byte lock, `OpenProcess` liveness --
     # compiles on no Linux runner, so no other job here can see it break.
     #
-    # The two crates only. The server crates do not build for Windows yet
-    # ( `windows-port-remaining` in TODO.md ); widen `-p` as they are ported.
+    # Widened the same day to every crate that builds for Windows: the two
+    # above, then `yesno-arrow`, `yesno-wire`, `yesno-eval`, `yesno-opencl`,
+    # `yesno-flight`, `yesno-tantivy` and `yesno-datafusion`, which passed
+    # 1 605 of 1 605 tests on a Windows 11 host first. The rest do not build
+    # there yet: `yesno-channel`, `yesno-plugin`, `yesno-server-utils` and
+    # `yesno-server` use `std::os::unix`, and `yesno-operator` and `yesno-e2e`
+    # depend on `yesno-server` ( `windows-port-remaining` in TODO.md ). Add a
+    # crate to both lines here, and to `scripts/gate.sh`'s cross-check, as it
+    # is ported.
     #
     # The clippy line is the one `scripts/gate.sh` runs as a cross-check from
     # Linux, flag for flag, which is what `check-gate-parity.py` compares; the
-    # explicit `--target` is the host here and costs nothing. The tests are
-    # what this job adds, since a cross-check cannot run them.
+    # explicit `--target` is the host here and costs nothing. One crate is
+    # here and not there: `yesno-datafusion` needs `zstd-sys`'s build script,
+    # which compiles C for the target, and a Linux host has no MSVC to do it.
+    # The tests are what this job adds, since a cross-check cannot run them.
+    #
+    # 60 minutes, not 45, since the widening: the cold build and the tests
+    # took 7 minutes on a 16-thread host, and this runner has 4 vCPUs.
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -493,10 +505,15 @@ jobs:
           restore-keys: ${{ runner.os }}-cargo-windows-
       - name: clippy
         run: |
-          cargo clippy -p yesno-platform -p yesno-core --target x86_64-pc-windows-msvc \
+          cargo clippy -p yesno-platform -p yesno-core -p yesno-arrow -p yesno-wire \
+            -p yesno-eval -p yesno-opencl -p yesno-flight -p yesno-tantivy \
+            -p yesno-datafusion --target x86_64-pc-windows-msvc \
             --all-targets --all-features -- -D warnings
       - name: tests
-        run: cargo test -p yesno-platform -p yesno-core --target x86_64-pc-windows-msvc
+        run: |
+          cargo test -p yesno-platform -p yesno-core -p yesno-arrow -p yesno-wire \
+            -p yesno-eval -p yesno-opencl -p yesno-flight -p yesno-tantivy \
+            -p yesno-datafusion --target x86_64-pc-windows-msvc
 
   lean-core:
     name: lean core (dependency guard)

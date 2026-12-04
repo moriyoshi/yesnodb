@@ -272,7 +272,7 @@ step "clippy (-D warnings, all targets, all features, whole workspace)"
 # fix the lint, or the gate goes back to being decorative.
 check cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-step "clippy for Windows (yesno-core and yesno-platform, cross-checked)"
+step "clippy for Windows (the ported crates, cross-checked)"
 # Added 2026-12-04. `yesno-core` and `yesno-platform` build and pass their tests
 # on Windows, and every line that only Windows compiles -- `yesno-platform`'s
 # `sys/windows.rs` and `store_file/range_flush.rs`, and the `cfg(not(target_os =
@@ -287,17 +287,21 @@ step "clippy for Windows (yesno-core and yesno-platform, cross-checked)"
 # tests; CI's `windows` job runs the same command on a Windows runner and then
 # runs them.
 #
-# Scoped to the two crates on purpose: the server crates do not build for
+# Scoped to the ported crates on purpose: the server crates do not build for
 # Windows yet ( `windows-port-remaining` in TODO.md ), so `--workspace` would
 # report that known gap on every run instead of a regression in the part that
-# is ported. Widen it as crates are ported.
+# is ported. Widened the same day from the first two crates to eight. CI's
+# list has a ninth, `yesno-datafusion`, which cannot be cross-checked: its
+# `zstd-sys` build script compiles C for the target, and there is no MSVC
+# here. Add a crate here and to CI's `windows` job as it is ported.
 #
 # A host without the target reports the skip by name in the verdict, the same
 # way a missing client toolchain is, rather than passing silently.
 windows_target=x86_64-pc-windows-msvc
 if rustup target list --installed 2>/dev/null | grep -qx "$windows_target"; then
-    check cargo clippy -p yesno-platform -p yesno-core --target x86_64-pc-windows-msvc \
-        --all-targets --all-features -- -D warnings
+    check cargo clippy -p yesno-platform -p yesno-core -p yesno-arrow -p yesno-wire \
+        -p yesno-eval -p yesno-opencl -p yesno-flight -p yesno-tantivy \
+        --target x86_64-pc-windows-msvc --all-targets --all-features -- -D warnings
 else
     host_skips+=("windows-clippy")
     printf '   SKIPPED: needs the %s standard library, absent on this host.\n' "$windows_target"
