@@ -76,9 +76,11 @@ fi
 
 fail=0
 steps_run=0
-# Client gates this host could not run, named in the verdict. A skip that is not
-# reported is the failure mode the client gates had in the first place.
-client_skips=()
+# Checks this host could not run, named in the verdict: the client gates whose
+# toolchain is absent, and the Windows lint when the target's standard library
+# is not installed. A skip that is not reported is the failure mode the client
+# gates had in the first place.
+host_skips=()
 # How many `step` calls each mode must reach. **Update these when adding or
 # removing a step** — a mismatch is reported, not silently tolerated.
 # **Raised 12 -> 14 and 18 -> 20 on 2026-09-14**, for two steps added the same
@@ -124,7 +126,11 @@ client_skips=()
 # **Raised 23 -> 24 and 29 -> 30 on 2026-10-14** for "nothing newly unwired".
 # Same diagnosis, same direction: one new unconditional `check` added in the
 # commit that adds the step.
-EXPECT_STEPS=24
+# **Raised 24 -> 25 and 30 -> 31 on 2026-12-04** for "clippy for Windows". One
+# new step added deliberately in this commit, next to the workspace clippy step.
+# Its `step` call is unconditional ( only the `check` inside it depends on the
+# host having the target ), so it counts in both modes.
+EXPECT_STEPS=25
 # Went 15 -> 14 on 2026-08-29 when the MIRI step was removed, and back to 15 on
 # 2026-08-30 with the two-node failover drill. The number is a coincidence,
 # not a restoration -- the MIRI step is gone and is not coming back here.
@@ -171,7 +177,7 @@ EXPECT_STEPS=24
 # `if [[ $deep -eq 0 ]]`, and deep mode is all of them. Counting `^step` with
 # grep gets a different answer, because some calls are indented and the whole
 # file is not one mode.
-EXPECT_STEPS_DEEP=30
+EXPECT_STEPS_DEEP=31
 step() {
     steps_run=$((steps_run + 1))
     printf '\n\033[1m== %s\033[0m\n' "$1"
@@ -199,9 +205,9 @@ verdict() {
     fi
     # Named, not counted away. A gate that silently covers three clients
     # instead of four is the state that let the ticket header break all three.
-    if (( ${#client_skips[@]} > 0 )); then
-        printf '\n\033[33m   %d client gate(s) not run on this host: %s\033[0m\n' \
-            "${#client_skips[@]}" "${client_skips[*]}"
+    if (( ${#host_skips[@]} > 0 )); then
+        printf '\n\033[33m   %d check(s) not run on this host: %s\033[0m\n' \
+            "${#host_skips[@]}" "${host_skips[*]}"
         printf '   This run says nothing about them. CI does.\n'
     fi
     [[ $fail -eq 0 ]] && printf '\n\033[32mgate passed\033[0m\n' || printf '\n\033[31mgate failed\033[0m\n'
@@ -265,6 +271,38 @@ step "clippy (-D warnings, all targets, all features, whole workspace)"
 # anything. Do not drop the flag to make a satellite's lint failure go away;
 # fix the lint, or the gate goes back to being decorative.
 check cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+step "clippy for Windows (yesno-core and yesno-platform, cross-checked)"
+# Added 2026-12-04. `yesno-core` and `yesno-platform` build and pass their tests
+# on Windows, and every line that only Windows compiles -- `yesno-platform`'s
+# `sys/windows.rs` and `store_file/range_flush.rs`, and the `cfg(not(target_os =
+# "linux"))` arms of the tests -- was invisible to the clippy step above, which
+# compiles for this host. The first Windows clippy run found exactly that: a
+# `needless_return` in `tests/invariants.rs` that had sat there since the test
+# was written, because no Linux build ever compiles that arm.
+#
+# **Cross-checked, not cross-built.** Clippy stops at metadata and never links,
+# so this needs only the target's standard library ( `rustup target add
+# x86_64-pc-windows-msvc` ), not MSVC or a Windows host. It cannot run the
+# tests; CI's `windows` job runs the same command on a Windows runner and then
+# runs them.
+#
+# Scoped to the two crates on purpose: the server crates do not build for
+# Windows yet ( `windows-port-remaining` in TODO.md ), so `--workspace` would
+# report that known gap on every run instead of a regression in the part that
+# is ported. Widen it as crates are ported.
+#
+# A host without the target reports the skip by name in the verdict, the same
+# way a missing client toolchain is, rather than passing silently.
+windows_target=x86_64-pc-windows-msvc
+if rustup target list --installed 2>/dev/null | grep -qx "$windows_target"; then
+    check cargo clippy -p yesno-platform -p yesno-core --target x86_64-pc-windows-msvc \
+        --all-targets --all-features -- -D warnings
+else
+    host_skips+=("windows-clippy")
+    printf '   SKIPPED: needs the %s standard library, absent on this host.\n' "$windows_target"
+    printf '            `rustup target add %s` enables it; CI job "windows" runs it.\n' "$windows_target"
+fi
 
 step "tests (workspace)"
 check cargo test --workspace
@@ -335,7 +373,7 @@ client_gate() {
     if command -v "$tool" >/dev/null 2>&1; then
         check "./$gate"
     else
-        client_skips+=("$gate")
+        host_skips+=("$gate")
         printf '   SKIPPED: %s needs `%s`, absent on this host.\n' "$gate" "$tool"
         printf '            CI job "%s" runs it; this run cannot vouch for it.\n' "$job"
     fi

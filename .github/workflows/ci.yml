@@ -452,6 +452,52 @@ jobs:
       - name: Check the standalone C ABI at its minimum
         run: cargo +1.100 check --manifest-path yesno-c/Cargo.toml --all-targets
 
+  windows:
+    name: windows (yesno-core and yesno-platform)
+    # Added 2026-12-04. `yesno-core` and `yesno-platform` pass every test on
+    # Windows 11 NTFS, and until this job the only place that was true was one
+    # developer host. Everything Windows-only -- the range flush that makes the
+    # page store durable there, the `LOCK` byte lock, `OpenProcess` liveness --
+    # compiles on no Linux runner, so no other job here can see it break.
+    #
+    # The two crates only. The server crates do not build for Windows yet
+    # ( `windows-port-remaining` in TODO.md ); widen `-p` as they are ported.
+    #
+    # The clippy line is the one `scripts/gate.sh` runs as a cross-check from
+    # Linux, flag for flag, which is what `check-gate-parity.py` compares; the
+    # explicit `--target` is the host here and costs nothing. The tests are
+    # what this job adds, since a cross-check cannot run them.
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustup target add x86_64-pc-windows-msvc
+          rustc --version
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-windows-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-windows-
+      - name: clippy
+        run: |
+          cargo clippy -p yesno-platform -p yesno-core --target x86_64-pc-windows-msvc \
+            --all-targets --all-features -- -D warnings
+      - name: tests
+        run: cargo test -p yesno-platform -p yesno-core --target x86_64-pc-windows-msvc
+
   lean-core:
     name: lean core (dependency guard)
     runs-on: ubuntu-latest

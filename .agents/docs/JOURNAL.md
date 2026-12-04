@@ -8094,3 +8094,39 @@ only for other processes.
   then accepted the lock.
 - Windows (`vienne.local`): `yesno-platform` and `yesno-core` pass 1 317 of
   1 317. That is the core's 1 305 plus the platform crate's 12.
+
+## 2026-12-04 -- A Windows CI job, and a Windows lint the local gate can run
+
+`windows-port-remaining` listed "a Windows CI job" as open, with nothing running
+the Windows code outside `vienne.local`. Two changes close the part of that
+which needs no decision:
+
+- `ci.yml` has a `windows` job on `windows-latest`. It runs clippy
+  ( `-p yesno-platform -p yesno-core --target x86_64-pc-windows-msvc
+  --all-targets --all-features -- -D warnings` ), then `cargo test` of the same
+  two crates. The server crates are left out because they do not build for
+  Windows yet; the `-p` list widens as they are ported.
+- `gate.sh` runs the same clippy line from Linux. Clippy stops at metadata and
+  never links, so it needs only the target's standard library, not MSVC or a
+  Windows host. A host without the target reports the skip by name in the
+  verdict, as a missing client toolchain already did; `client_skips` became
+  `host_skips` for that. `EXPECT_STEPS` went 24 -> 25 and 30 -> 31.
+
+**The first run of the cross-check found a real lint.**
+`i6_punching_returns_allocated_blocks_to_the_filesystem` ended its
+`cfg(not(target_os = "linux"))` arm with a `return;`, which is redundant
+there because the Linux arm is compiled out. Clippy rejects it, and no Linux
+build ever compiles that arm, so it had sat there since the test was written.
+Fixed by dropping the `return`; behaviour is unchanged on every target.
+
+Verified: the cross-check failed on that line before the fix and passes
+after. On `vienne.local`, both of the job's commands pass as written: clippy is
+clean, and the tests pass 1 318 of 1 318 across 25 binaries ( the earlier entry's 1 317
+predates the `Published` views test ). The routine gate passes, with all 25 steps run.
+`check-gate-parity.py` agrees. Note that its clippy comparison unions the flags
+of every clippy line in a file, so a flag dropped from only the Windows line,
+while the workspace line still carries it, would not be reported.
+
+**Not verified: the workflow itself.** As with every job in `ci.yml` before
+its first run, the runner image, cache paths on Windows, and `shell: bash` are
+untested until GitHub runs it.

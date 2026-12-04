@@ -654,8 +654,9 @@ fn i6_punching_returns_allocated_blocks_to_the_filesystem() {
     {
         // `FALLOC_FL_PUNCH_HOLE` is Linux-only and `punch` is a deliberate no-op
         // elsewhere, so there is nothing to observe rather than something broken.
+        // No `return`: the Linux block below is compiled out here, so this is
+        // already the last statement, and clippy rejects the redundant one.
         eprintln!("skipped: hole punching is implemented on Linux only");
-        return;
     }
     #[cfg(target_os = "linux")]
     {
