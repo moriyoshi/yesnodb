@@ -860,7 +860,7 @@ Everything below is on-disk state for one shard. The full rationale for each dec
 | Constant | Value | Where | Why it is that value |
 |---|---|---|---|
 | `SLAB_SIZE` | 2 MiB | `store/mod.rs` | Equal to the PMD size, so no extent straddles a huge-page folio. |
-| `SEGMENT_SIZE` | 1 GiB | `segment.rs` | A multiple of `SLAB_SIZE`, so no extent straddles a mapping boundary and one `Buffer` never needs two guards. |
+| `SEGMENT_SIZE` | 1 GiB ( 8 MiB on Windows ) | `segment.rs` | A multiple of `SLAB_SIZE`, so no extent straddles a mapping boundary and one `Buffer` never needs two guards. Also the step a shard file grows by. On Windows the file is not sparse, so a segment is disk rather than address space, and 1 GiB cost every shard 1 GiB of disk at creation ( 2026-12-04 ). A writable open rounds a file up to a whole segment, so a shard copied from a platform with smaller segments still maps fully. |
 | `INDEX_NODE` | 1 KiB | `store/mod.rs` | Node size sets *write* amplification under COW, not read latency. 4 KiB rewrote ~4 KiB of index per ~5 B of payload change. |
 | `PACK_MAX` | 2028 | `extent.rs` | Below the clustered-payload cliff. Tail-waste is flat across 512–1014, so the choice is free there; 2028 is what avoids a 17% regression when payloads cluster near 1310 B. |
 | `CHUNKKEY_BYTES` | 14 | `extent.rs` | A `ChunkKey` is 112 significant bits. Storing it as 16 wastes two bytes on *every* index entry. |

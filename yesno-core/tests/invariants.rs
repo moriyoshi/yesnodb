@@ -117,7 +117,7 @@ fn i2_published_extents_are_never_written_in_place() {
     // Read only as far as the allocator has actually opened slabs.
     //
     // The shard file is a full `SEGMENT_SIZE` — **1 GiB from the moment it is
-    // created**, sparse and almost entirely zero. Reading all of it twice and
+    // created** off Windows ( 8 MiB there ), sparse and almost entirely zero. Reading all of it twice and
     // comparing it byte-wise in a debug build is what made this test take 37
     // seconds. Extents can only exist inside allocated slabs, so this bound is
     // exact, not a sample.

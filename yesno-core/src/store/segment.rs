@@ -72,7 +72,8 @@
 //! the bookkeeping; this module's part is to hand it the published segments as
 //! the views to flush through. The price is that a Windows shard file is fully
 //! allocated, a whole `SEGMENT_SIZE` at a time, where Linux leaves holes; and
-//! `punch` returns no space there.
+//! `punch` returns no space there. That is why `SEGMENT_SIZE` is 8 MiB on
+//! Windows and not 1 GiB: a segment there is disk, not address space.
 //!
 //! # Refcounting is one of three reclamation conditions, not the rule
 //!
@@ -106,13 +107,27 @@ use crate::store::SLAB_SIZE;
 // call to `yesno-platform`'s Unix module.
 
 /// Bytes per mmap segment. A multiple of [`SLAB_SIZE`] so no extent straddles a
-/// segment boundary.
+/// segment boundary. Growth is rounded up to a whole segment, so this is also
+/// the step a shard file grows by.
 ///
 /// 1 GiB balances two costs: smaller segments mean more `Arc` clones on the read
 /// path, larger ones mean a single long-lived `Buffer` pins more *virtual*
 /// address space ( physical pages stay page-cache backed and evictable, so this
-/// is address space, not RSS ). Do not go below 256 MiB or above 4 GiB.
-pub const SEGMENT_SIZE: u64 = 1 << 30;
+/// is address space, not RSS ). Do not go below 256 MiB or above 4 GiB on a
+/// platform where the file is sparse.
+///
+/// **8 MiB on Windows, where the file is not sparse.** The Windows durability
+/// path needs every cluster allocated when the file grows ( "Durability on
+/// Windows" above ), so growth there costs real disk, not address space. With 1
+/// GiB segments every shard of every database took 1 GiB of disk from the
+/// moment it was created. The yesno-core test suite peaked at 43 GB, and a
+/// GitHub runner's disk ran out under it on 2026-12-04. 8 MiB is the step
+/// `yesno_platform::StoreFile` already pads the valid data length by, so a
+/// growth and a padding write cross the same boundaries. The read-path cost is
+/// no different: one `Arc` clone per `Buffer` whatever the segment size. What
+/// grows is the segment list, to at most 32 768 entries at `MAX_SHARD_BYTES`,
+/// cloned only when a growth meets a live reader.
+pub const SEGMENT_SIZE: u64 = if cfg!(windows) { 8 << 20 } else { 1 << 30 };
 
 const _: () = assert!(
     SEGMENT_SIZE.is_multiple_of(SLAB_SIZE),
@@ -423,6 +438,20 @@ impl SegmentedMmap {
 
     fn open_with_access(path: impl AsRef<Path>, writable: bool) -> std::io::Result<Self> {
         let file = yesno_platform::StoreFile::open(path.as_ref(), writable)?;
+        // A writable file is extended to a whole segment before anything is
+        // mapped. Growth maps only *new* segments (I6), so a last segment mapped
+        // short would stay short for this handle's whole life, and every cell
+        // past its end would be unreadable even after the file grew over it.
+        // This process always grows by whole segments, but `SEGMENT_SIZE`
+        // differs by platform: a shard written on Windows, copied to Linux,
+        // ends partway through a 1 GiB segment. Read-only opens never grow
+        // the file, so a short last segment covers all there is.
+        if writable {
+            let len = file.file_len()?;
+            if !len.is_multiple_of(SEGMENT_SIZE) {
+                file.grow(len.next_multiple_of(SEGMENT_SIZE))?;
+            }
+        }
         let this = SegmentedMmap {
             file,
             segs: Mutex::new(Arc::new(Vec::new())),
@@ -1325,6 +1354,37 @@ mod tests {
         // grow_to with a smaller length must be a no-op, not a truncation.
         m.grow_to(1024).unwrap();
         assert_eq!(m.file_len().unwrap(), SEGMENT_SIZE * 2);
+    }
+
+    /// A file that ends partway through a segment, as a shard written where
+    /// `SEGMENT_SIZE` is smaller does, is extended to a whole segment by a
+    /// writable open. Otherwise its last segment is mapped short, growth never
+    /// remaps it (I6), and a cell written past the old end, inside that
+    /// segment, can be written but never read.
+    #[test]
+    fn a_writable_open_extends_a_short_file_to_a_whole_segment() {
+        let path = tmp("short");
+        let _c = Cleanup(path.clone());
+        // One slab: short of a segment on every platform.
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(SLAB_SIZE)
+            .unwrap();
+
+        // Read-only leaves the file as it is.
+        let r = SegmentedMmap::open_read_only(&path).unwrap();
+        assert_eq!(r.file_len().unwrap(), SLAB_SIZE);
+        drop(r);
+
+        let m = SegmentedMmap::open(&path).unwrap();
+        assert_eq!(m.file_len().unwrap(), SEGMENT_SIZE);
+        m.grow_to(SEGMENT_SIZE).unwrap();
+        // The last slab of the first segment, past the file's original end.
+        let cell = SEGMENT_SIZE - SLAB_SIZE + SLAB_META;
+        let data = vec![0x5Au8; 256];
+        m.write_at(cell, &data).unwrap();
+        assert_eq!(m.buffer_at(cell, data.len()).unwrap().as_slice(), &data[..]);
+        assert_eq!(m.read_at(cell, data.len()).unwrap(), data);
     }
 
     #[test]

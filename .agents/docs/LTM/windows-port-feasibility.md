@@ -227,3 +227,27 @@ Every Windows call, and every Unix call `std` does not offer, is in the `yesno-p
 
 The three Windows durability tests moved with the code and run over a whole-file mapping instead of segments. The crate has no dependencies; `scripts/check-lean-core.sh` exempts it from the core's budget only while that holds.
 
+
+## Disk cost per shard: 8 MiB segments on Windows ( 2026-12-04 )
+
+The durability path needs the shard file fully allocated, and the store grows it in whole `SEGMENT_SIZE` steps. At 1 GiB that made **every shard of every database cost 1 GiB of disk from creation**, which the module header's "fully allocated wherever it has grown" did not spell out. The first run of the `windows` CI job found it: three `db::tests` failed in `Db::open` with "shard file I/O error", because the runner's disk ran out.
+
+**Measured on `vienne.local`**, by sampling C:'s free space every 50 ms during the run:
+
+| Run, 4 test threads | Peak disk |
+|---|---|
+| `yesno-core --lib`, 1 GiB segments | 43.2 GB |
+| `yesno-core` and `yesno-platform`, every binary, 8 MiB segments | 1.52 GB |
+
+Sampling the largest temp files showed every shard file at exactly 1.00 GB, including those of tests that write a few kilobytes.
+
+**The fix is `SEGMENT_SIZE` = 8 MiB on Windows**, still 1 GiB elsewhere. It is `yesno-platform`'s `VDL_STEP`, so growth and the padding write cross the same boundaries. I6 is unchanged: growth still pushes new segments and never remaps one. A writable open now rounds the file up to a whole segment first, because a shard written on Windows and copied to Linux would otherwise map its last 1 GiB segment short, forever.
+
+**Checkpoint cost, measured rather than assumed.** Growth marks the metadata dirty and forces a full flush, so 8 MiB growth could add a full flush per 8 MiB on top of the valid-data-length crossings. One shard, 64 rounds of 1 000 keys with an 8 KiB bitmap each, then a checkpoint, alternating the builds (`.agents-workspace/tmp/growbench`):
+
+| `SEGMENT_SIZE` | Wall time | Checkpoint total | p50 | File at the end |
+|---|---|---|---|---|
+| 8 MiB | 23.63 s, 23.85 s | 3 308 ms, 3 361 ms | 53.5, 54.0 ms | 512 MiB |
+| 1 GiB | 23.79 s, 23.76 s | 3 410 ms, 3 427 ms | 55.1, 55.9 ms | 1 024 MiB |
+
+No difference beyond noise at this size. Not measured: many shards checkpointing at once, where a full flush costs far more ( "The cause" above ), and shards past a few hundred MiB, where each full flush walks more mapped bytes.

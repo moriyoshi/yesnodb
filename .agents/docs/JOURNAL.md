@@ -8130,3 +8130,48 @@ while the workspace line still carries it, would not be reported.
 **Not verified: the workflow itself.** As with every job in `ci.yml` before
 its first run, the runner image, cache paths on Windows, and `shell: bash` are
 untested until GitHub runs it.
+
+## 2026-12-04 -- The Windows CI job's first run: every Windows shard cost 1 GiB of disk
+
+The `windows` job ran for the first time on the push of `a7d9771`. Clippy
+passed; three `db::tests` failed inside `Db::open` with
+`Invariant("shard file I/O error")`. None reproduced on `vienne.local` in six
+runs of the lib suite, at 16 threads and at the runner's 4.
+
+**The cause was disk, and it is a product defect, not a CI one.** The store
+grows a shard file in whole `SEGMENT_SIZE` ( 1 GiB ) steps, and on Windows the
+file is deliberately not sparse, so NTFS allocates every byte. A fresh
+database therefore cost 1 GiB of disk per shard. Sampling C:'s free space on
+vienne put the lib suite's peak at 43.2 GB; sampling the temp directory showed
+every shard file at exactly 1.00 GB. Vienne has hundreds of GB free, and the
+runner does not. The store's `io_err` maps every `io::Error` kind but
+`NotFound` and `PermissionDenied` to one string, which is why the message
+named no cause.
+
+**Fix, chosen by the maintainer from three options:** grow in 8 MiB steps on
+Windows. Implemented as `SEGMENT_SIZE = if cfg!(windows) { 8 MiB } else
+{ 1 GiB }` rather than by replacing a short last segment as it grows, which
+was the option as offered: the replacement would recreate a segment, against
+I6's wording, while a smaller segment keeps every mapping append-only and
+changes nothing else. The header's floor of 256 MiB stays for sparse
+platforms; its reasons are address space and `Arc` traffic, and neither is
+what a Windows segment costs.
+
+One consequence needed code: a shard written on Windows, copied to Linux,
+ends partway through a 1 GiB segment. Its last segment would be mapped short,
+growth never remaps it, and a cell written past the old end could not be read
+back. A writable open now rounds the file up to a whole segment first.
+`a_writable_open_extends_a_short_file_to_a_whole_segment` covers it; with the
+rounding disabled it fails at the length check, and with that check also
+removed, the read-back fails with "extent straddles a segment boundary".
+
+The suspected cost, a full flush per 8 MiB of growth on top of the
+valid-data-length crossings, did not show: one growing shard checkpointed 64
+times took 3 308 and 3 361 ms in total at 8 MiB against 3 410 and 3 427 ms at
+1 GiB, ending at 512 MiB against 1 024 MiB. Many concurrent shards and large
+shards were not measured. Figures and construction are in
+`LTM/windows-port-feasibility.md`, "Disk cost per shard".
+
+Verified on vienne: Windows clippy clean, `yesno-core` and `yesno-platform`
+1 319 of 1 319 across 25 binaries, with the whole suite's peak disk at
+1.52 GB.
