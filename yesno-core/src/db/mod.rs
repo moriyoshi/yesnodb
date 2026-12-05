@@ -7535,10 +7535,21 @@ mod tests {
         db.checkpoint_staggered(gap).unwrap();
         let staggered = t.elapsed();
 
-        db.insert_many(1, &[4]).unwrap();
-        let t = std::time::Instant::now();
-        db.checkpoint().unwrap();
-        let plain = t.elapsed();
+        // The fastest of several plain checkpoints, not one. A single sample
+        // failed this test three times ( 2026-11-06 locally, 2026-12-02 and
+        // 2026-12-05 on CI ) when one fsync stalled: 200 ms plain against
+        // 308 ms staggered on the last. The minimum keeps the test's power,
+        // because a default path that slept would put every sample, and so
+        // the minimum, at least two gaps above the work.
+        let plain = (0..3u64)
+            .map(|i| {
+                db.insert_many(1, &[4 + i]).unwrap();
+                let t = std::time::Instant::now();
+                db.checkpoint().unwrap();
+                t.elapsed()
+            })
+            .min()
+            .unwrap();
 
         // Three gaps for four shards: the first shard pays none.
         assert!(

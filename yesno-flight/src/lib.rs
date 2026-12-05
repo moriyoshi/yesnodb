@@ -297,7 +297,7 @@ enum Request2 {
     Key(u64),
     Expr(AnyExpr, Option<u64>),
 }
-pub use client::{Ack, QueryInfo, QueryStream, YesnoClient};
+pub use client::{failed_rows, Ack, ConditionalAck, QueryInfo, QueryStream, Taken, YesnoClient};
 pub use ticket::{SetWire, Ticket};
 pub use yesno_wire::{
     AnyExpr, BigBinOp, BigExpr, BigFoldOp, BigLit, BoolExpr, FoldOp, IntExpr, QueryRequest,

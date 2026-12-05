@@ -8326,3 +8326,134 @@ compare the staggered call against the **minimum** of several plain
 checkpoints. A default path that slept would make every plain sample at least
 two gaps slower, so the minimum still catches that regression, while one slow
 fsync in one sample no longer fails the test.
+
+## 2026-12-06 -- Production-readiness gaps filed, and the first four worked
+
+A review of whether yesnodb is fit for production use found it not yet fit as
+a system of record. The engine's correctness testing is strong; what is
+missing is operating evidence and some client-facing guarantees. The gaps
+were filed in TODO.md. Already filed before: `no-idempotency-key-on-the-write-path`,
+`no-session-guarantees-on-the-flight-surface`,
+`conditional-operations-are-in-the-go-client-only`,
+`fuzz-corpora-are-discarded-and-the-targets-run-nowhere`,
+`miri-cannot-reach-the-mmap-unsafe-sites`,
+`the-lockfiles-carry-61-known-vulnerabilities` and
+`wal-peak-on-a-slow-ci-runner`. New: `production-soak-test`,
+`failover-can-lose-acknowledged-writes`, `power-loss-test` and
+`timing-bounds-fail-ci-without-a-code-change`.
+
+Then, cheapest first:
+
+**The README contradicted the engine.** It said "There is no compare-and-set
+or conditional write"; `no-conditional-write` was closed on 2026-12-01. It now
+describes per-ordinal preconditions, says there is still no compare-and-set
+on a version, and says only the Go client sends them.
+
+**The checkpoint-gap test compares against the fastest of three plain
+checkpoints.** Calibrated by making `Db::checkpoint` sleep 60 ms between
+shards: the test fails ( "210 ms against 275 ms" ). Restored, it passed five
+of five. The change is inside `#[cfg(test)]`.
+
+**The fuzz targets run, weekly in CI.** A `fuzz` job with `deep`'s trigger
+runs every target derived from the directory, `decode_expr` for 1 200 s and
+the others for 600 s, `-rss_limit_mb=4096`, the dictionary where there is one,
+and the corpus carried in the Actions cache rather than committed. Each target
+was run locally with those flags for 20 s first ( `cargo-fuzz` 0.13.2, the
+version the job pins ): clean. It has not run on GitHub yet.
+
+**Vulnerabilities: 36 in 20 packages to 30 in 14, High 6 to 5**, by the same
+`osv-scanner-action:v2.7.0` image over HEAD and then the working tree.
+
+- The AWS SDK family went to its latest releases together. The `=` pins exist
+  to keep the family under the Rust 1.100 floor, and the latest releases
+  declare 1.94.1, so the pins moved rather than went. Moving `aws-config`
+  alone to 1.9.0 did not compile: two `aws-smithy-schema` versions, two
+  `SharedClientProtocol` types. The family is one unit.
+- `yesno-server-utils` moved from kube 1.1 to the operator's 4.2 with no code
+  change.
+- `yesno-operator` swapped the deprecated `serde_yaml` for `serde_norway`; the
+  CRD test that compares against the checked-in file byte for byte passed.
+- The Go example module took `golang.org/x/net` 0.62.0; the Go client gate
+  passed.
+
+**The Bazel repin had a chicken-and-egg step.** `build-e2e-image.sh` builds the
+PostgreSQL artifacts inside the image, under `--lockfile_mode=error`, so with
+`Cargo.lock` changed the image itself fails to build and the documented repin
+command, which runs in that image, cannot be reached. It worked to run the
+repin in the previous `yesno-e2e:local` image over a mounted copy of the
+working tree, then a plain `update` to normalize the `CARGO_BAZEL_REPIN`
+record, then `--lockfile_mode=error` to confirm, all in one container. The
+procedure in `.bazelrc` does not say this; it assumes an image that builds.
+
+## 2026-12-06 -- A power-loss test at the operating-system level, calibrated
+
+`power-loss-test` asked for a cut of power, not a killed process. The existing
+`fs_crash_server` kills `yesnod` inside the QEMU guest, which leaves the guest
+kernel and its page cache alive, so a missing `fdatasync` cannot fail it.
+
+**The harness.** `fs_prepare`'s QEMU launch moved into `boot`, which a reboot
+reuses on the same root overlay, data disk and forwarded ports; each later boot
+writes its own serial and QEMU logs. `fs_power_cut` drops the `Vm`, whose
+`Drop` is SIGKILL and a wait, then boots again, re-mounts the backend's data
+filesystem, recreates the tmpfs `/run/yesno`, and starts `yesnod`.
+`fs_writer_start(key, start=)` runs a writer **on the host** over the
+forwarded Flight port, one ordinal per commit, so the record of what was
+acknowledged survives the cut it checks. It syncs the guest first, so that the
+only state at risk is the state the writer is racing. `fs_writer_wait` and
+`fs_writer_stop` report the acknowledged set, the exclusive bound of what was
+sent, and the error the writer stopped on.
+
+**The scenario.** `e2e/filesystems/power_loss.py`, ext4 on LVM, three rounds
+cutting after 40, 100 and 160 acknowledgements, the second behind a
+checkpoint. Each round asserts that nothing acknowledged was lost, nothing from
+an earlier round was lost, and nothing never sent appeared. First run: 41, 102
+and 163 acknowledged, each writer stopped on a broken pipe mid-request, and in
+two rounds that unacknowledged in-flight commit survived, which is allowed.
+
+**Calibrated.** A temporary harness patch, not committed, preloaded a shim into
+`yesnod` that makes `fsync`, `fdatasync`, `msync` and `sync_file_range` return
+0 without flushing. The scenario then failed in its first round: "acknowledged
+and lost: [0, 1, 2, ...]". So a pass means the flushes are what kept the data.
+
+**What it cannot show.** QEMU's writes land in the host's page cache, which
+outlives the cut, so the model is a device that honours flushes. A drive that
+reorders or drops its own cache needs block-level replay ( `dm-log-writes` ),
+which needs root here; the WSL2 kernel on `vienne.local` is built without
+`CONFIG_DM_LOG_WRITES`. ZFS and Btrfs arms are not written yet: `yn_arg` takes
+integers only, so the backend is fixed in the file.
+
+## 2026-12-06 -- Conditional rows in the Rust Flight client
+
+`conditional-operations-are-in-the-go-client-only`, the Rust half. The engine
+and the server had carried `insert_if_absent`, `remove_if_present` and
+`take_first_absent` since 2026-12-01; `yesno-flight`'s own client could not
+send them.
+
+**The API choice, and what it protects.** `Ack` is `Copy` with public fields,
+and a take's chosen ordinals follow the acknowledgement's sixteen bytes, so
+putting them on `Ack` would have cost `Copy` and every struct literal. They
+come back instead from a new `apply_conditional`, as `ConditionalAck { ack,
+taken: Vec<Taken> }`. `apply` and `stage` accept the two point conditions,
+whose acknowledgement is the ordinary sixteen bytes, and refuse a take row
+before sending, since accepting it would drop what the server chose. The plain
+put path is still strict about an 8- or 16-byte acknowledgement; only
+`apply_conditional` reads a tail. `Mutation` gained three variants; the crate
+is 0.1.0 and its consumers are in this tree, and the workspace clippy found no
+exhaustive match to break.
+
+The `count` and nullable `also` columns are added only when a take row is
+present, so every batch without one stays exactly `mutations_schema()`.
+`failed_rows( &FlightError )` returns the trailer's row indices for a
+`FAILED_PRECONDITION` and `None` for anything else, the Rust shape of Go's
+`*PreconditionError`.
+
+**Test and calibration.** `conditional_rows_apply_all_or_nothing_and_report_takes`
+runs against an in-process server: point conditions that hold, a three-row
+batch failing rows 0 and 2 that leaves row 1 unapplied, a take reporting
+`[10, 11, 12]` at row index 1 and writing them under `also`, a take with too
+few free ordinals, and `apply` refusing a take. With the `also` column sent as
+nulls it fails at the `also` key's membership ( `left: []` ). A first attempt
+at that calibration patched a line `cargo fmt` had already reflowed, so the
+patch missed and the test "passed" against unmodified code; the second patched
+the formatted line. A calibration that does not fail has to be checked for
+having applied at all.

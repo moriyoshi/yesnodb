@@ -45,12 +45,12 @@ tower = "0.5"
 # Keep the EC2 control plane in-process and typed. Exact top-level versions and
 # the lockfile's paired Smithy releases stay within this crate's Rust 1.100 promise;
 # newer SDK-family releases raise their MSRV independently.
-aws-config = { version = "=1.8.3", default-features = false, features = [
+aws-config = { version = "=1.13.4", default-features = false, features = [
     "behavior-version-latest",
     "default-https-client",
     "rt-tokio",
 ] }
-aws-sdk-ec2 = { version = "=1.154.0", features = ["behavior-version-latest"] }
+aws-sdk-ec2 = { version = "=1.286.0", features = ["behavior-version-latest"] }
 # `tls-ring`, not `tls-aws-lc`. Both are real feature names in tonic 0.14; the
 # difference is that `aws-lc-rs` wants CMake and a C toolchain at build time
 # while `ring` is `cc`-only. This crate vendors `protoc` because it must remain

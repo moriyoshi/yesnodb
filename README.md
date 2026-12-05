@@ -86,9 +86,13 @@ Known limitations relevant to deployment:
   delete restores the deleted ordinal and reports success. A Flight write
   transaction remembers recent commit outcomes only while that server process
   remains alive.
-- There is no compare-and-set or conditional write. A read-modify-write
-  performed by a client can lose a concurrent update with no error on either
-  side.
+- Conditional writes are per ordinal: a batch can require an ordinal to be
+  absent or present ( `insert_if_absent`, `remove_if_present`,
+  `take_first_absent` ), and fails as a whole if any requirement does not hold.
+  There is no compare-and-set on a version, so a read-modify-write whose
+  decision is not expressible as membership can still lose a concurrent update
+  with no error on either side. Of the clients, the Go and Rust clients can
+  send conditional operations so far.
 - Snapshot eviction can occur to enforce the configured space-amplification
   policy.
 - PostgreSQL integration has the consistency and recovery limitations above.

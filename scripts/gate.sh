@@ -769,6 +769,7 @@ for target in yesno-core/fuzz/fuzz_targets/*.rs; do
     fi
 done
 printf '   they need a time budget, so they take an argument rather than a default\n'
+printf '   CI'"'"'s weekly `fuzz` job runs each for 10-20 minutes ( since 2026-12-06 )\n'
 printf '   set -rss_limit_mb deliberately: decode_expr peaks near 1 GiB when healthy\n'
 
 verdict "$EXPECT_STEPS_DEEP"

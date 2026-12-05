@@ -50,12 +50,19 @@ pub const OWNS: &[&str] = &[
     "fs_archive_fence",
     "fs_crash_server",
     "fs_restart_server",
+    "fs_writer_start",
+    "fs_writer_wait",
+    "fs_writer_stop",
+    "fs_power_cut",
     "fs_snapshot_wait",
     "fs_mount_isolation",
     "fs_cleanup",
 ];
 
 const GUEST_WAIT: Duration = Duration::from_secs(90);
+// One writer RPC. A cut makes the next one fail at once, as the forwarded port
+// closes with QEMU; this bounds only a guest that stalls without dying.
+const WRITER_RPC_WAIT: Duration = Duration::from_secs(10);
 const SERVER_WAIT: Duration = Duration::from_secs(45);
 const SNAPSHOT_WAIT: Duration = Duration::from_secs(30);
 // Keep fixture boot failure below the guest startup bound while allowing slow CI hosts.
@@ -132,11 +139,15 @@ impl Backend {
 
 struct Vm {
     child: Child,
+    flight_port: u16,
     control_port: u16,
     console: GuestConsole,
     log: PathBuf,
     qemu_log: PathBuf,
     backend: Backend,
+    /// The disks this guest booted from, kept so a power cut can boot them again.
+    overlay: PathBuf,
+    data: PathBuf,
 }
 
 struct GuestConsole {
@@ -419,6 +430,29 @@ pub struct FilesystemState {
     lease: Option<Vec<u8>>,
     s3: Option<S3Fixture>,
     archive_running: bool,
+    /// Guest boots so far, which names each boot's logs.
+    boots: u32,
+    writer: Option<Writer>,
+}
+
+/// A host-side writer that inserts one ordinal per commit over the guest's
+/// forwarded Flight port, recording each one the server acknowledged.
+///
+/// It runs on the host, not in the guest, so the record of what was
+/// acknowledged survives the power cut it is there to check.
+struct Writer {
+    thread: std::thread::JoinHandle<()>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    acked: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+    attempted: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+/// What a stopped writer reports.
+struct WriterReport {
+    acked: Vec<u64>,
+    attempted: u64,
+    error: Option<String>,
 }
 
 fn fs_err(verb: &str, error: impl std::fmt::Display) -> MontyException {
@@ -953,81 +987,7 @@ impl FilesystemState {
 
         let flight_port = free_port()?;
         let control_port = free_port()?;
-        let log = root.join(format!("{}-serial.log", backend.name()));
-        let qemu_log = root.join(format!("{}-qemu.log", backend.name()));
-        let serial_socket = root.join(format!("{}-console.sock", backend.name()));
-        let process_log = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&qemu_log)
-            .map_err(|error| format!("cannot create QEMU process log: {error}"))?;
-        let process_err = process_log
-            .try_clone()
-            .map_err(|error| format!("cannot clone QEMU process log: {error}"))?;
-        let forwarding = format!(
-            "user,id=net0,hostfwd=tcp:127.0.0.1:{flight_port}-:50051,hostfwd=tcp:127.0.0.1:{control_port}-:50052"
-        );
-        let chardev = format!(
-            "socket,id=console,path={},server=on,wait=on",
-            serial_socket.display()
-        );
-        let append = format!(
-            "root={} rootfstype=ext4 rw rootwait console={} net.ifnames=0 biosdevname=0 systemd.show_status=yes",
-            guest_root_device(),
-            guest_console()
-        );
-        let root_device = guest_block_device("root");
-        let data_device = guest_block_device("data");
-        let mut child = Command::new(qemu_binary())
-            .args(["-machine", qemu_machine(), "-accel", "kvm", "-cpu", "host"])
-            .args([
-                "-m", "2048", "-smp", "2", "-display", "none", "-monitor", "none", "-chardev",
-            ])
-            .arg(&chardev)
-            .args(["-serial", "chardev:console"])
-            .arg("-kernel")
-            .arg(&kernel)
-            .arg("-append")
-            .arg(append)
-            .args([
-                "-drive",
-                &format!("if=none,id=root,file={},format=qcow2", overlay.display()),
-            ])
-            .args(["-device", &root_device])
-            .args([
-                "-drive",
-                &format!("if=none,id=data,file={},format=raw", data.display()),
-            ])
-            .args(["-device", &data_device])
-            .args(["-netdev", &forwarding, "-device", guest_net_device()])
-            .args(["-no-reboot"])
-            .stdout(Stdio::from(process_log))
-            .stderr(Stdio::from(process_err))
-            .spawn()
-            .map_err(|error| format!("cannot start {}: {error}", qemu_binary()))?;
-        let console = match GuestConsole::connect(&serial_socket, log.clone(), GUEST_WAIT) {
-            Ok(console) => console,
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let qemu = std::fs::read_to_string(&qemu_log).unwrap_or_default();
-                return Err(format!("{error}\nQEMU process log:\n{qemu}"));
-            }
-        };
-        self.vm = Some(Vm {
-            child,
-            control_port,
-            console,
-            log,
-            qemu_log,
-            backend,
-        });
-
-        self.vm_mut()?
-            .command("test -b /dev/disk/by-id/virtio-data")?;
-        self.vm_mut()?.command(
-            "ip link set eth0 up && ip address replace 10.0.2.15/24 dev eth0 && ip route replace default via 10.0.2.2",
-        )?;
+        self.boot(root, backend, &overlay, &data, flight_port, control_port)?;
         let setup = match backend {
             Backend::Zfs => {
                 "modprobe zfs && zpool create -f -m /var/lib/yesno yesno-e2e /dev/disk/by-id/virtio-data && zfs set snapdir=visible yesno-e2e && zfs create -o mountpoint=/var/lib/yesno-restore yesno-e2e/restore"
@@ -1090,6 +1050,108 @@ impl FilesystemState {
                 .command("systemctl start yesno-snapshot-agent.service")?;
         }
         self.wait_server(SERVER_WAIT)
+    }
+
+    /// Start QEMU on existing disks and wait for the guest's console.
+    ///
+    /// Separate from [`Self::prepare`] so a power cut can boot the same root
+    /// overlay and data disk again. Every boot after the first writes its own
+    /// logs and console socket, since the first ones were opened `create_new`
+    /// and are the record of what happened before the cut.
+    fn boot(
+        &mut self,
+        root: &Path,
+        backend: Backend,
+        overlay: &Path,
+        data: &Path,
+        flight_port: u16,
+        control_port: u16,
+    ) -> Result<(), String> {
+        let kernel = image_path("YESNO_E2E_GUEST_KERNEL", "/opt/yesno-e2e/vmlinuz");
+        let suffix = match self.boots {
+            0 => String::new(),
+            n => format!("-boot{n}"),
+        };
+        self.boots += 1;
+        let log = root.join(format!("{}-serial{suffix}.log", backend.name()));
+        let qemu_log = root.join(format!("{}-qemu{suffix}.log", backend.name()));
+        let serial_socket = root.join(format!("{}-console{suffix}.sock", backend.name()));
+        let process_log = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&qemu_log)
+            .map_err(|error| format!("cannot create QEMU process log: {error}"))?;
+        let process_err = process_log
+            .try_clone()
+            .map_err(|error| format!("cannot clone QEMU process log: {error}"))?;
+        let forwarding = format!(
+            "user,id=net0,hostfwd=tcp:127.0.0.1:{flight_port}-:50051,hostfwd=tcp:127.0.0.1:{control_port}-:50052"
+        );
+        let chardev = format!(
+            "socket,id=console,path={},server=on,wait=on",
+            serial_socket.display()
+        );
+        let append = format!(
+            "root={} rootfstype=ext4 rw rootwait console={} net.ifnames=0 biosdevname=0 systemd.show_status=yes",
+            guest_root_device(),
+            guest_console()
+        );
+        let root_device = guest_block_device("root");
+        let data_device = guest_block_device("data");
+        let mut child = Command::new(qemu_binary())
+            .args(["-machine", qemu_machine(), "-accel", "kvm", "-cpu", "host"])
+            .args([
+                "-m", "2048", "-smp", "2", "-display", "none", "-monitor", "none", "-chardev",
+            ])
+            .arg(&chardev)
+            .args(["-serial", "chardev:console"])
+            .arg("-kernel")
+            .arg(&kernel)
+            .arg("-append")
+            .arg(append)
+            .args([
+                "-drive",
+                &format!("if=none,id=root,file={},format=qcow2", overlay.display()),
+            ])
+            .args(["-device", &root_device])
+            .args([
+                "-drive",
+                &format!("if=none,id=data,file={},format=raw", data.display()),
+            ])
+            .args(["-device", &data_device])
+            .args(["-netdev", &forwarding, "-device", guest_net_device()])
+            .args(["-no-reboot"])
+            .stdout(Stdio::from(process_log))
+            .stderr(Stdio::from(process_err))
+            .spawn()
+            .map_err(|error| format!("cannot start {}: {error}", qemu_binary()))?;
+        let console = match GuestConsole::connect(&serial_socket, log.clone(), GUEST_WAIT) {
+            Ok(console) => console,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let qemu = std::fs::read_to_string(&qemu_log).unwrap_or_default();
+                return Err(format!("{error}\nQEMU process log:\n{qemu}"));
+            }
+        };
+        self.vm = Some(Vm {
+            child,
+            flight_port,
+            control_port,
+            console,
+            log,
+            qemu_log,
+            backend,
+            overlay: overlay.to_owned(),
+            data: data.to_owned(),
+        });
+
+        self.vm_mut()?
+            .command("test -b /dev/disk/by-id/virtio-data")?;
+        self.vm_mut()?.command(
+            "ip link set eth0 up && ip address replace 10.0.2.15/24 dev eth0 && ip route replace default via 10.0.2.2",
+        )?;
+        Ok(())
     }
 
     fn endpoint(&self) -> Result<String, String> {
@@ -1581,9 +1643,176 @@ impl FilesystemState {
         })
     }
 
+    /// Start the host-side writer on `key`, from ordinal `from` upward.
+    ///
+    /// Syncs the guest first, so that the setup `fs_prepare` wrote to the root
+    /// disk, and every earlier commit, is on the disks before the writer's
+    /// commits start. Then the only state a power cut can lose is the state
+    /// this writer is racing, which is what the scenario is asking about.
+    fn start_writer(&mut self, key: u64, from: u64) -> Result<(), String> {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        if self.writer.is_some() {
+            return Err("a writer is already running".into());
+        }
+        let endpoint = format!("http://127.0.0.1:{}", self.vm()?.flight_port);
+        self.vm_mut()?.command("sync")?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let acked = Arc::new(Mutex::new(Vec::new()));
+        let attempted = Arc::new(AtomicU64::new(from));
+        let error = Arc::new(Mutex::new(None));
+        let thread = {
+            let (stop, acked, attempted, error) = (
+                stop.clone(),
+                acked.clone(),
+                attempted.clone(),
+                error.clone(),
+            );
+            std::thread::spawn(move || {
+                let fail = |message: String| *error.lock().unwrap() = Some(message);
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(e) => return fail(format!("cannot start the writer runtime: {e}")),
+                };
+                runtime.block_on(async {
+                    let mut client = match tokio::time::timeout(
+                        WRITER_RPC_WAIT,
+                        yesno_flight::YesnoClient::connect(endpoint),
+                    )
+                    .await
+                    {
+                        Ok(Ok(client)) => client,
+                        Ok(Err(e)) => return fail(format!("cannot connect: {e}")),
+                        Err(_) => return fail("connecting timed out".into()),
+                    };
+                    let mut ordinal = from;
+                    while !stop.load(Ordering::Acquire) {
+                        // Published before the request, so `attempted` bounds
+                        // everything the server could have seen, acknowledged
+                        // or not.
+                        attempted.store(ordinal + 1, Ordering::Release);
+                        match tokio::time::timeout(
+                            WRITER_RPC_WAIT,
+                            client.insert(std::iter::once((key, ordinal))),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => acked.lock().unwrap().push(ordinal),
+                            Ok(Err(e)) => return fail(format!("insert {ordinal}: {e}")),
+                            Err(_) => return fail(format!("insert {ordinal} timed out")),
+                        }
+                        ordinal += 1;
+                    }
+                });
+            })
+        };
+        self.writer = Some(Writer {
+            thread,
+            stop,
+            acked,
+            attempted,
+            error,
+        });
+        Ok(())
+    }
+
+    /// Wait until the writer has `count` acknowledgements; fail if it died first.
+    fn wait_writer(&mut self, count: usize, timeout: Duration) -> Result<usize, String> {
+        let writer = self.writer.as_ref().ok_or("no writer is running")?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let have = writer.acked.lock().unwrap().len();
+            if have >= count {
+                return Ok(have);
+            }
+            if writer.thread.is_finished() {
+                let error = writer.error.lock().unwrap().clone();
+                return Err(format!(
+                    "the writer stopped after {have} acknowledgements: {}",
+                    error.unwrap_or_else(|| "no error recorded".into())
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "{have} of {count} acknowledgements before the deadline"
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn stop_writer(&mut self) -> Result<WriterReport, String> {
+        use std::sync::atomic::Ordering;
+        let writer = self.writer.take().ok_or("no writer is running")?;
+        writer.stop.store(true, Ordering::Release);
+        writer
+            .thread
+            .join()
+            .map_err(|_| "the writer thread panicked".to_owned())?;
+        let acked = std::mem::take(&mut *writer.acked.lock().unwrap());
+        let error = writer.error.lock().unwrap().take();
+        Ok(WriterReport {
+            acked,
+            attempted: writer.attempted.load(Ordering::Acquire),
+            error,
+        })
+    }
+
+    /// Cut the guest's power, then boot it again on the same disks.
+    ///
+    /// SIGKILL to QEMU is the cut: the guest kernel never runs again, so
+    /// whatever sat in its page cache unflushed is gone, which a killed
+    /// `yesnod` alone cannot show because the guest kernel would still hold
+    /// its writes. What QEMU itself had written is in the host's page cache
+    /// and survives, so this models a device that honours flushes; a drive
+    /// that reorders or drops its own cache is out of reach of this harness.
+    fn power_cut(&mut self, root: &Path) -> Result<(), String> {
+        if self.archive_running {
+            return Err("stop the archive sidecar before cutting the power".into());
+        }
+        let vm = self
+            .vm
+            .take()
+            .ok_or("no filesystem guest; call fs_prepare() first")?;
+        let (backend, flight_port, control_port) = (vm.backend, vm.flight_port, vm.control_port);
+        let (overlay, data) = (vm.overlay.clone(), vm.data.clone());
+        // `Vm`'s drop is the cut: `Child::kill` is SIGKILL, then a wait.
+        drop(vm);
+        self.lease = None;
+        self.boot(root, backend, &overlay, &data, flight_port, control_port)?;
+        let remount = match backend {
+            Backend::Zfs => {
+                "modprobe zfs && (zpool list yesno-e2e >/dev/null 2>&1 || zpool import -f yesno-e2e)"
+            }
+            Backend::Btrfs => {
+                "modprobe btrfs && mkdir -p /mnt/yesno && (mountpoint -q /mnt/yesno || mount -o user_subvol_rm_allowed /dev/disk/by-id/virtio-data /mnt/yesno)"
+            }
+            Backend::Lvm => {
+                "modprobe dm_snapshot && vgchange -ay yesno-e2e && mkdir -p /mnt/yesno/data && (mountpoint -q /mnt/yesno/data || mount /dev/yesno-e2e/data /mnt/yesno/data)"
+            }
+        };
+        self.vm_mut()?.command(remount)?;
+        self.vm_mut()?
+            .command(&format!(
+                "install -d -m 0755 -o {DAEMON_USER} -g {DAEMON_USER} /run/yesno && systemctl start yesnod.service"
+            ))?;
+        if backend == Backend::Lvm {
+            self.vm_mut()?
+                .command("systemctl start yesno-snapshot-agent.service")?;
+        }
+        self.wait_server(SERVER_WAIT)
+    }
+
     fn cleanup(&mut self) -> Result<(), String> {
         if self.archive_running {
             self.stop_archive()?;
+        }
+        if self.writer.is_some() {
+            self.stop_writer()?;
         }
         let Some(mut vm) = self.vm.take() else {
             return Err("no filesystem guest; call fs_prepare() first".into());
@@ -1806,6 +2035,53 @@ impl World {
                     .map_err(|error| fs_err(verb, error))?;
                 self.filesystems
                     .wait_server(SERVER_WAIT)
+                    .map_err(|error| fs_err(verb, error))?;
+                Ok(MontyObject::None)
+            }
+            "fs_writer_start" => {
+                a.exact(1)?;
+                a.kw_allowed(&["start"])?;
+                let key = a.u64(0)?;
+                let from = a.kw_usize_min("start", 0, 0)? as u64;
+                self.filesystems
+                    .start_writer(key, from)
+                    .map_err(|error| fs_err(verb, error))?;
+                Ok(MontyObject::None)
+            }
+            "fs_writer_wait" => {
+                a.exact(1)?;
+                a.kw_allowed(&["timeout_ms"])?;
+                let count = a.usize_at(0)?;
+                let timeout = Duration::from_millis(a.kw_usize("timeout_ms", 60_000)? as u64);
+                self.filesystems
+                    .wait_writer(count, timeout)
+                    .map(whole_obj)
+                    .map_err(|error| fs_err(verb, error))
+            }
+            "fs_writer_stop" => {
+                a.exact(0)?;
+                a.no_kwargs()?;
+                let report = self
+                    .filesystems
+                    .stop_writer()
+                    .map_err(|error| fs_err(verb, error))?;
+                Ok(dict(vec![
+                    (
+                        "acked",
+                        MontyObject::List(report.acked.into_iter().map(int_obj).collect()),
+                    ),
+                    ("attempted", int_obj(report.attempted)),
+                    (
+                        "error",
+                        report.error.map_or(MontyObject::None, MontyObject::String),
+                    ),
+                ]))
+            }
+            "fs_power_cut" => {
+                a.exact(0)?;
+                a.no_kwargs()?;
+                self.filesystems
+                    .power_cut(&self.root)
                     .map_err(|error| fs_err(verb, error))?;
                 Ok(MontyObject::None)
             }

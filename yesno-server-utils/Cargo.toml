@@ -19,18 +19,18 @@ path = "src/bin/yesno-archive.rs"
 yesno-core.workspace = true
 yesno-server = { path = "../yesno-server", version = "0.1.0" }
 bytes = "1"
-aws-config = { version = "=1.8.3", default-features = false, features = [
+aws-config = { version = "=1.13.4", default-features = false, features = [
     "behavior-version-latest",
     "default-https-client",
     "rt-tokio",
 ] }
-aws-sdk-ecs = { version = "=1.82.0", features = ["behavior-version-latest"] }
-kube = { version = "=1.1.0", default-features = false, features = [
+aws-sdk-ecs = { version = "=1.162.0", features = ["behavior-version-latest"] }
+kube = { version = "=4.2.1", default-features = false, features = [
     "client",
     "rustls-tls",
     "ring",
 ] }
-k8s-openapi = { version = "=0.25.0", features = ["v1_30"] }
+k8s-openapi = { version = "0.28", features = ["v1_36"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 clap = { version = "4", features = ["derive", "env"] }
 crc32c.workspace = true

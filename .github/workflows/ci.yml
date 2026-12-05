@@ -763,3 +763,63 @@ jobs:
         run: |
           cargo build --release -p yesno-server -p yesno-server-utils
           ./yesno-server/dist/two-node.sh
+
+  fuzz:
+    name: fuzz (decoders, timed)
+    # Added 2026-12-06. Until this job the three fuzz targets ran nowhere: not
+    # the gate, not `--deep`, not CI ( `fuzz-corpora-are-discarded-and-the-
+    # targets-run-nowhere` in TODO.md ). They decode untrusted input -- a
+    # container off disk, a foreign `.roaring` file, and a query expression
+    # from a client -- so a panic in any of them is a crash a peer can cause.
+    #
+    # Same trigger as `deep`: weekly, or a manual run that asks for it. The
+    # targets are derived from the directory, as `scripts/gate.sh` lists them,
+    # so a new target is fuzzed without editing this. Budgets follow the
+    # measurements in `yesno-core/fuzz/README.md`: `decode_expr` has the
+    # largest surface and was still finding edges, so it gets twice the time.
+    #
+    # `-rss_limit_mb=4096`, not libFuzzer's 2 048 default: `decode_expr` peaked
+    # at 1 040 MB on a legitimate input, close enough that the default could
+    # report a memory-hungry case as a crash.
+    #
+    # The corpus is carried between runs in the Actions cache rather than
+    # committed, which keeps the compute without the 1 712-file churn the TODO
+    # entry costed. Losing the cache costs coverage, not correctness. A crash
+    # input is uploaded as an artifact, since it is the only reproducer.
+    if: github.event_name == 'schedule' || inputs.run_deep
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: yesno-core
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install nightly and cargo-fuzz
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo install cargo-fuzz --version 0.13.2 --locked
+      - uses: actions/cache@v4
+        with:
+          path: yesno-core/fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      - name: Run every target for its budget
+        run: |
+          set -euo pipefail
+          for target in fuzz/fuzz_targets/*.rs; do
+            name=${target##*/}
+            name=${name%.rs}
+            budget=600
+            [[ "$name" == decode_expr ]] && budget=1200
+            dict=()
+            [[ -f "fuzz/$name.dict" ]] && dict=("-dict=fuzz/$name.dict")
+            echo "== $name, ${budget} s"
+            cargo +nightly fuzz run "$name" -- \
+              -max_total_time="$budget" -rss_limit_mb=4096 "${dict[@]}"
+          done
+      - name: Upload crash inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: yesno-core/fuzz/artifacts

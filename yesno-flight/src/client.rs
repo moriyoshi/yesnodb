@@ -28,8 +28,9 @@ use crate::mutations_schema;
 use crate::{
     pairs_schema, AnyExpr, QueryRequest, ServerStats, SetExpr, Ticket, ACTION_ABORT_WRITE,
     ACTION_BEGIN_WRITE, ACTION_CLEAR, ACTION_COMMIT_WRITE, ACTION_CONTAINS, ACTION_INSERT_ONE,
-    ACTION_REMOVE_ONE, BATCH_ROWS, OP_DELETE_KEY, OP_INSERT, OP_INSERT_RANGE, OP_REMOVE,
-    OP_REMOVE_RANGE, PUT_APPLY, PUT_INSERT, PUT_REMOVE, PUT_TXN_PREFIX,
+    ACTION_REMOVE_ONE, BATCH_ROWS, FAILED_ROWS_METADATA, OP_DELETE_KEY, OP_INSERT,
+    OP_INSERT_IF_ABSENT, OP_INSERT_RANGE, OP_REMOVE, OP_REMOVE_IF_PRESENT, OP_REMOVE_RANGE,
+    OP_TAKE_FIRST_ABSENT, PUT_APPLY, PUT_INSERT, PUT_REMOVE, PUT_TXN_PREFIX,
 };
 
 /// An open write transaction.
@@ -71,19 +72,214 @@ pub enum Mutation {
     DeleteKey {
         key: u64,
     },
+    /// Insert `ordinal` only if it is absent. If it is present, the whole
+    /// batch fails `FAILED_PRECONDITION` and nothing in it is applied; see
+    /// [`failed_rows`]. Needs [`crate::FEATURE_CONDITIONAL_APPLY`].
+    InsertIfAbsent {
+        key: u64,
+        ordinal: u64,
+    },
+    /// Remove `ordinal` only if it is present; otherwise the whole batch
+    /// fails, as for [`Mutation::InsertIfAbsent`].
+    RemoveIfPresent {
+        key: u64,
+        ordinal: u64,
+    },
+    /// Insert under `key` the `n` lowest ordinals in `lo..=hi` that are
+    /// absent, and the same ordinals under `also` when it is set. Fewer than
+    /// `n` free fails the whole batch. The chosen ordinals come back only
+    /// through [`YesnoClient::apply_conditional`], so [`YesnoClient::apply`]
+    /// and [`YesnoClient::stage`] refuse this row rather than discard them.
+    TakeFirstAbsent {
+        key: u64,
+        lo: u64,
+        hi: u64,
+        n: u32,
+        also: Option<u64>,
+    },
+}
+
+/// One row as the wire carries it: `mutations_schema`'s four columns, plus
+/// the `count` and nullable `also` a take row needs.
+struct Row {
+    key: u64,
+    lo: u64,
+    hi: u64,
+    op: u8,
+    count: Option<u64>,
+    also: Option<u64>,
 }
 
 impl Mutation {
-    /// `( key, lo, hi, op )` as `mutations_schema` carries it.
-    fn columns(self) -> (u64, u64, u64, u8) {
+    fn row(self) -> Row {
+        let plain = |key, lo, hi, op| Row {
+            key,
+            lo,
+            hi,
+            op,
+            count: None,
+            also: None,
+        };
         match self {
-            Mutation::Insert { key, ordinal } => (key, ordinal, ordinal, OP_INSERT),
-            Mutation::Remove { key, ordinal } => (key, ordinal, ordinal, OP_REMOVE),
-            Mutation::InsertRange { key, lo, hi } => (key, lo, hi, OP_INSERT_RANGE),
-            Mutation::RemoveRange { key, lo, hi } => (key, lo, hi, OP_REMOVE_RANGE),
-            Mutation::DeleteKey { key } => (key, 0, 0, OP_DELETE_KEY),
+            Mutation::Insert { key, ordinal } => plain(key, ordinal, ordinal, OP_INSERT),
+            Mutation::Remove { key, ordinal } => plain(key, ordinal, ordinal, OP_REMOVE),
+            Mutation::InsertRange { key, lo, hi } => plain(key, lo, hi, OP_INSERT_RANGE),
+            Mutation::RemoveRange { key, lo, hi } => plain(key, lo, hi, OP_REMOVE_RANGE),
+            Mutation::DeleteKey { key } => plain(key, 0, 0, OP_DELETE_KEY),
+            Mutation::InsertIfAbsent { key, ordinal } => {
+                plain(key, ordinal, ordinal, OP_INSERT_IF_ABSENT)
+            }
+            Mutation::RemoveIfPresent { key, ordinal } => {
+                plain(key, ordinal, ordinal, OP_REMOVE_IF_PRESENT)
+            }
+            Mutation::TakeFirstAbsent {
+                key,
+                lo,
+                hi,
+                n,
+                also,
+            } => Row {
+                key,
+                lo,
+                hi,
+                op: OP_TAKE_FIRST_ABSENT,
+                count: Some(u64::from(n)),
+                also,
+            },
         }
     }
+}
+
+/// Encode a mixed batch. `refuse_takes_in` names the caller that cannot
+/// report a take's chosen ordinals, or is empty for one that can.
+///
+/// The `count` and `also` columns are added only when a take row is present,
+/// so a batch without one stays exactly `mutations_schema()`, which every
+/// server that predates conditional rows accepts.
+fn mutation_batches(
+    mutations: impl IntoIterator<Item = Mutation>,
+    refuse_takes_in: &str,
+) -> Result<(Vec<RecordBatch>, u64, arrow_schema::SchemaRef)> {
+    let rows: Vec<Row> = mutations.into_iter().map(Mutation::row).collect();
+    let takes = rows.iter().any(|r| r.count.is_some());
+    if takes && !refuse_takes_in.is_empty() {
+        return Err(FlightError::protocol(format!(
+            "{refuse_takes_in} cannot report the ordinals a TakeFirstAbsent row chooses; \
+             use apply_conditional"
+        )));
+    }
+    let sent = u64::try_from(rows.len())
+        .map_err(|_| FlightError::protocol("mutation count does not fit in u64"))?;
+    let schema = if takes {
+        let mut fields: Vec<_> = mutations_schema().fields().iter().cloned().collect();
+        fields.push(Arc::new(arrow_schema::Field::new(
+            "count",
+            arrow_schema::DataType::UInt64,
+            true,
+        )));
+        fields.push(Arc::new(arrow_schema::Field::new(
+            "also",
+            arrow_schema::DataType::UInt64,
+            true,
+        )));
+        Arc::new(arrow_schema::Schema::new(fields))
+    } else {
+        mutations_schema()
+    };
+    if rows.is_empty() {
+        return Ok((Vec::new(), 0, schema));
+    }
+    let mut columns: Vec<arrow_array::ArrayRef> = vec![
+        Arc::new(UInt64Array::from_iter_values(rows.iter().map(|r| r.key))),
+        Arc::new(UInt64Array::from_iter_values(rows.iter().map(|r| r.lo))),
+        Arc::new(UInt64Array::from_iter_values(rows.iter().map(|r| r.hi))),
+        Arc::new(arrow_array::UInt8Array::from_iter_values(
+            rows.iter().map(|r| r.op),
+        )),
+    ];
+    if takes {
+        columns.push(Arc::new(UInt64Array::from_iter(
+            rows.iter().map(|r| r.count),
+        )));
+        columns.push(Arc::new(UInt64Array::from_iter(
+            rows.iter().map(|r| r.also),
+        )));
+    }
+    let batch = RecordBatch::try_new(schema.clone(), columns).map_err(FlightError::from)?;
+    Ok((vec![batch], sent, schema))
+}
+
+/// The ordinals one [`Mutation::TakeFirstAbsent`] row chose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Taken {
+    /// The row's index in the batch, counting every row.
+    pub row: u32,
+    /// The ordinals taken, ascending.
+    pub ordinals: Vec<u64>,
+}
+
+/// [`YesnoClient::apply_conditional`]'s result: the acknowledgement, and what
+/// each take row chose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConditionalAck {
+    pub ack: Ack,
+    pub taken: Vec<Taken>,
+}
+
+/// The rows a conditional batch failed on, if `error` is that failure.
+///
+/// A conditional batch that does not hold fails `FAILED_PRECONDITION` with
+/// every failed row's index, ascending, in the `yesno-failed-rows-bin`
+/// trailer. Any other error, or a trailer that is not whole `u32`s, gives
+/// `None`.
+pub fn failed_rows(error: &FlightError) -> Option<Vec<u32>> {
+    let FlightError::Tonic(status) = error else {
+        return None;
+    };
+    if status.code() != tonic::Code::FailedPrecondition {
+        return None;
+    }
+    let bytes = status
+        .metadata()
+        .get_bin(FAILED_ROWS_METADATA)?
+        .to_bytes()
+        .ok()?;
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    Some(
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| u32::from_le_bytes(*b))
+            .collect(),
+    )
+}
+
+/// Parse the take section an acknowledgement carries after its 16 bytes: per
+/// take row its index ( `u32` ), how many ( `u32` ), then the ordinals
+/// ( `u64` each ), all little-endian.
+fn decode_taken(mut tail: &[u8]) -> Result<Vec<Taken>> {
+    let short = || FlightError::protocol("yesno acknowledgement has a truncated take section");
+    let mut taken = Vec::new();
+    while !tail.is_empty() {
+        let header = tail.get(..8).ok_or_else(short)?;
+        let row = u32::from_le_bytes(header[..4].try_into().unwrap());
+        let count = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
+        let body = tail
+            .get(8..8 + count.checked_mul(8).ok_or_else(short)?)
+            .ok_or_else(short)?;
+        let ordinals = body
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| u64::from_le_bytes(*b))
+            .collect();
+        taken.push(Taken { row, ordinals });
+        tail = &tail[8 + count * 8..];
+    }
+    Ok(taken)
 }
 
 /// What the server acknowledged for one ingest call.
@@ -109,6 +305,18 @@ pub struct Ack {
 }
 
 impl Ack {
+    /// Decode an acknowledgement that may carry a take section after its
+    /// sixteen bytes, returning that section.
+    fn decode_with_tail(metadata: &[u8]) -> Result<(Self, &[u8])> {
+        match metadata.len() {
+            n if n > 16 => {
+                let ack = Self::decode(&metadata[..16])?;
+                Ok((ack, &metadata[16..]))
+            }
+            _ => Ok((Self::decode(metadata)?, &[])),
+        }
+    }
+
     fn decode(metadata: &[u8]) -> Result<Self> {
         let rows = metadata
             .get(..8)
@@ -606,7 +814,11 @@ where
     ) -> Result<u64> {
         let mut command = PUT_TXN_PREFIX.to_vec();
         command.extend_from_slice(&txn.0.to_le_bytes());
-        Ok(self.put_mutations(mutations, &command).await?.rows)
+        let (batches, sent, schema) = mutation_batches(mutations, "stage")?;
+        Ok(self
+            .put_batches_with(batches, sent, &command, schema)
+            .await?
+            .rows)
     }
 
     /// Publish a transaction, returning the one version its work became
@@ -636,42 +848,37 @@ where
     /// The one-shot form: everything fits in one request, so there is no
     /// handle to begin, abort or expire. Use [`Self::begin_write`] when the
     /// work spans several requests.
+    ///
+    /// [`Mutation::InsertIfAbsent`] and [`Mutation::RemoveIfPresent`] rows make
+    /// the whole batch conditional. A [`Mutation::TakeFirstAbsent`] row is
+    /// refused here, because its chosen ordinals would be lost; use
+    /// [`Self::apply_conditional`].
     pub async fn apply(&mut self, mutations: impl IntoIterator<Item = Mutation>) -> Result<Ack> {
-        self.put_mutations(mutations, PUT_APPLY).await
+        let (batches, sent, schema) = mutation_batches(mutations, "apply")?;
+        self.put_batches_with(batches, sent, PUT_APPLY, schema)
+            .await
     }
 
-    async fn put_mutations(
+    /// [`Self::apply`] for a batch with conditional rows, reporting what each
+    /// [`Mutation::TakeFirstAbsent`] row chose.
+    ///
+    /// All or nothing: if any conditional row does not hold, nothing is
+    /// applied and the call fails `FAILED_PRECONDITION`; [`failed_rows`] names
+    /// the rows. Ask [`Self::supports`] for
+    /// [`crate::FEATURE_CONDITIONAL_APPLY`] first: an older server refuses the
+    /// operation codes as `INVALID_ARGUMENT`.
+    pub async fn apply_conditional(
         &mut self,
         mutations: impl IntoIterator<Item = Mutation>,
-        command: &[u8],
-    ) -> Result<Ack> {
-        let (mut keys, mut los, mut his, mut ops) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for m in mutations {
-            let (key, lo, hi, op) = m.columns();
-            keys.push(key);
-            los.push(lo);
-            his.push(hi);
-            ops.push(op);
-        }
-        let sent = u64::try_from(keys.len())
-            .map_err(|_| FlightError::protocol("mutation count does not fit in u64"))?;
-        let batches = if keys.is_empty() {
-            Vec::new()
-        } else {
-            vec![RecordBatch::try_new(
-                mutations_schema(),
-                vec![
-                    Arc::new(UInt64Array::new(keys.into(), None)),
-                    Arc::new(UInt64Array::new(los.into(), None)),
-                    Arc::new(UInt64Array::new(his.into(), None)),
-                    Arc::new(arrow_array::UInt8Array::new(ops.into(), None)),
-                ],
-            )
-            .map_err(FlightError::from)?]
-        };
-        self.put_batches_with(batches, sent, command, mutations_schema())
-            .await
+    ) -> Result<ConditionalAck> {
+        let (batches, sent, schema) = mutation_batches(mutations, "")?;
+        let (ack, tail) = self
+            .put_batches_tail(batches, sent, PUT_APPLY, schema)
+            .await?;
+        Ok(ConditionalAck {
+            ack,
+            taken: decode_taken(&tail)?,
+        })
     }
 
     /// Apply container batches atomically: one commit, one version.
@@ -823,25 +1030,46 @@ where
         command: &[u8],
         schema: arrow_schema::SchemaRef,
     ) -> Result<Ack> {
+        let (ack, tail) = self
+            .put_batches_tail(batches, sent, command, schema)
+            .await?;
+        if !tail.is_empty() {
+            return Err(FlightError::protocol(format!(
+                "yesno ingest acknowledgement has {} bytes, expected 8 or 16",
+                16 + tail.len()
+            )));
+        }
+        Ok(ack)
+    }
+
+    /// `do_put`, returning the acknowledgement and any take section after it.
+    async fn put_batches_tail(
+        &mut self,
+        batches: Vec<RecordBatch>,
+        sent: u64,
+        command: &[u8],
+        schema: arrow_schema::SchemaRef,
+    ) -> Result<(Ack, Vec<u8>)> {
         let descriptor = FlightDescriptor::new_cmd(command.to_vec());
         let input = FlightDataEncoderBuilder::new()
             .with_schema(schema)
             .with_flight_descriptor(Some(descriptor))
             .build(futures::stream::iter(batches.into_iter().map(Ok)));
         let mut acknowledgements = self.flight.do_put(input).await?;
-        let mut acknowledged = None;
+        let mut last = None;
         while let Some(result) = acknowledgements.try_next().await? {
-            acknowledged = Some(Ack::decode(result.app_metadata.as_ref())?);
+            last = Some(result.app_metadata);
         }
-        let acknowledged = acknowledged
-            .ok_or_else(|| FlightError::protocol("yesno returned no ingest acknowledgement"))?;
+        let metadata =
+            last.ok_or_else(|| FlightError::protocol("yesno returned no ingest acknowledgement"))?;
+        let (acknowledged, tail) = Ack::decode_with_tail(metadata.as_ref())?;
         if acknowledged.rows != sent {
             return Err(FlightError::protocol(format!(
                 "yesno acknowledged {} of {sent} ingest pairs",
                 acknowledged.rows
             )));
         }
-        Ok(acknowledged)
+        Ok((acknowledged, tail.to_vec()))
     }
 
     async fn u64_action(&mut self, name: &str, request: Vec<u8>) -> Result<u64> {

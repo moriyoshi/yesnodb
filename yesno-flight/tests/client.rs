@@ -264,3 +264,115 @@ async fn a_flight_query_never_observes_half_a_multi_shard_commit() {
     let _ = stop.send(());
     let _ = task.await;
 }
+
+/// The Rust client's conditional rows, end to end: point preconditions, the
+/// all-or-nothing failure naming every failed row, and a take reporting what
+/// it chose. Until 2026-12-06 only the Go client could send these.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conditional_rows_apply_all_or_nothing_and_report_takes() {
+    use yesno_flight::client::Mutation;
+    use yesno_flight::{failed_rows, Taken, FEATURE_CONDITIONAL_APPLY};
+
+    let directory = tempfile::tempdir().unwrap();
+    let db = Arc::new(Db::open(directory.path()).unwrap());
+    let (url, stop, task) = serve(db).await;
+    let mut client = YesnoClient::connect(url).await.unwrap();
+    assert!(client.supports(FEATURE_CONDITIONAL_APPLY).await.unwrap());
+
+    async fn members(client: &mut YesnoClient, key: u64) -> Vec<u64> {
+        client
+            .get(key)
+            .await
+            .unwrap()
+            .collect_ordinals()
+            .await
+            .unwrap()
+    }
+
+    client
+        .apply([Mutation::Insert { key: 1, ordinal: 5 }])
+        .await
+        .unwrap();
+    // Both hold, so both apply.
+    client
+        .apply([
+            Mutation::InsertIfAbsent { key: 1, ordinal: 6 },
+            Mutation::RemoveIfPresent { key: 1, ordinal: 5 },
+        ])
+        .await
+        .unwrap();
+    assert_eq!(members(&mut client, 1).await, vec![6]);
+
+    // Rows 0 and 2 fail, so row 1, which would hold, is not applied either.
+    let error = client
+        .apply([
+            Mutation::InsertIfAbsent { key: 1, ordinal: 6 },
+            Mutation::InsertIfAbsent { key: 1, ordinal: 7 },
+            Mutation::RemoveIfPresent {
+                key: 1,
+                ordinal: 99,
+            },
+        ])
+        .await
+        .unwrap_err();
+    assert_eq!(failed_rows(&error), Some(vec![0, 2]), "{error}");
+    assert_eq!(members(&mut client, 1).await, vec![6]);
+
+    // A take reports its choices, and writes them under `also` too. The plain
+    // row after it shows the row index counts every row.
+    let outcome = client
+        .apply_conditional([
+            Mutation::Insert { key: 4, ordinal: 1 },
+            Mutation::TakeFirstAbsent {
+                key: 2,
+                lo: 10,
+                hi: 20,
+                n: 3,
+                also: Some(3),
+            },
+        ])
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.taken,
+        vec![Taken {
+            row: 1,
+            ordinals: vec![10, 11, 12]
+        }]
+    );
+    assert!(outcome.ack.version.is_some());
+    assert_eq!(members(&mut client, 2).await, vec![10, 11, 12]);
+    assert_eq!(members(&mut client, 3).await, vec![10, 11, 12]);
+
+    // Fewer free than asked fails the batch and names the row.
+    let error = client
+        .apply_conditional([Mutation::TakeFirstAbsent {
+            key: 2,
+            lo: 10,
+            hi: 12,
+            n: 1,
+            also: None,
+        }])
+        .await
+        .unwrap_err();
+    assert_eq!(failed_rows(&error), Some(vec![0]), "{error}");
+
+    // `apply` would have to drop the chosen ordinals, so it refuses the row
+    // before sending anything; that is not a precondition failure.
+    let error = client
+        .apply([Mutation::TakeFirstAbsent {
+            key: 2,
+            lo: 0,
+            hi: 9,
+            n: 1,
+            also: None,
+        }])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("apply_conditional"), "{error}");
+    assert_eq!(failed_rows(&error), None);
+    assert_eq!(members(&mut client, 2).await, vec![10, 11, 12]);
+
+    stop.send(()).unwrap();
+    task.await.unwrap();
+}

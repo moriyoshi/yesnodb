@@ -60,13 +60,13 @@ yesno-datafusion = { path = "../yesno-datafusion", version = "55.0.0" }
 datafusion.workspace = true
 arrow-array.workspace = true
 arrow-flight = "59.2"
-aws-config = { version = "=1.8.3", default-features = false, features = [
+aws-config = { version = "=1.13.4", default-features = false, features = [
     "default-https-client",
     "rt-tokio",
     "credentials-process",
     "sso",
 ] }
-aws-sdk-ec2 = { version = "=1.154.0", features = ["behavior-version-latest"] }
+aws-sdk-ec2 = { version = "=1.286.0", features = ["behavior-version-latest"] }
 futures = "0.3"
 # Decode the sidecar's local Protobuf state copied over the guest serial TTY.
 base64 = "0.22"

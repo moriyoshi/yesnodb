@@ -33,6 +33,18 @@ build --incompatible_enable_cc_toolchain_resolution
 #   docker run --rm yesno-e2e:local bash -c \
 #     'CARGO_BAZEL_REPIN=1 bazel mod deps --lockfile_mode=update >&2 && cat MODULE.bazel.lock' \
 #     > MODULE.bazel.lock
+#
+# That image bakes in the checkout, so it repins the lock it was built with.
+# After a `Cargo.lock` change the image cannot be rebuilt first either: its
+# build runs Bazel under this flag and stops on the stale lock. Repin a copy of
+# the working tree mounted into the previous image instead, then normalize and
+# check in the same container ( done this way on 2026-12-06 ):
+#
+#   docker run --rm -v "$COPY:/src:ro" yesno-e2e:local bash -c 'set -e;
+#     cp -a /src /tmp/w && cd /tmp/w;
+#     CARGO_BAZEL_REPIN=1 bazel mod deps --lockfile_mode=update >&2;
+#     bazel mod deps --lockfile_mode=update >&2;
+#     bazel mod deps --lockfile_mode=error >&2; cat MODULE.bazel.lock' > MODULE.bazel.lock
 common --lockfile_mode=error
 
 # A test that cannot say why it failed costs more than the time it saves.

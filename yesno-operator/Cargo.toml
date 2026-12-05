@@ -18,7 +18,10 @@ ring = "0.17"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml = "0.9"
+# `serde_yaml` was deprecated by its author and pulls the unmaintained
+# `unsafe-libyaml` ( RUSTSEC-2024-0449 ). `serde_norway` is the maintained fork
+# with the same API, and the checked-in CRD test pins byte-identical output.
+serde_norway = "0.9"
 thiserror.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 tonic = { version = "0.14", features = ["tls-ring"] }
