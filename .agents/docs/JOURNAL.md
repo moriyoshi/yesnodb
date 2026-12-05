@@ -8256,3 +8256,73 @@ was slower in some way these simulations do not capture.
 
 So the test's bound is not to be loosened: it pins the property that failed,
 and how the log came to hold 78% of the history on that runner is open.
+
+## 2026-12-05 -- `wal-peak-on-a-slow-ci-runner`: how the log is cut, and two more causes ruled out
+
+A scratch copy of the failing test ( `.agents-workspace/tmp/walpeak/` ) records
+each checkpoint's `WalGenerationRotated` events through `DbOptions::events`,
+plus the log size and the visible watermark after it. No `src/` change.
+
+**How the log is normally cut.** Every checkpoint rotates both shards, and
+each rotation reclaims the generation sealed by the *previous* checkpoint,
+never its own: the generation it just sealed ends at the physical end of the
+log, and some commit is almost always appended there and still waiting for its
+group fsync, so `wal_replay_lsn` is below that end. So the log after a
+checkpoint holds one interval plus what arrived during the checkpoint, ~14%
+of an 8-checkpoint run here. That matches the earlier local measurements.
+
+**Ruled out, besides the two in the 2026-12-04 entry:**
+
+- Uniform CPU starvation. One CPU shared with 4 and 12 busy loops brought the
+  commit count down to 160-308, the CI run's range, and the peak stayed at
+  16-19% of history.
+- Periodic long fsyncs. 200 and 400 ms injected into every 150th
+  `fsync`/`fdatasync` ( `strace -e inject=...:when=400+150:delay_exit=` ):
+  15-18%. In hindsight this cannot do it: during a shared fsync stall every
+  writer is blocked too, so the log stops growing as well.
+
+**What would produce 78%.** The log has to keep growing while the
+checkpoints reclaim nothing, which means `w` stalls while appends continue.
+`w` is a prefix rule, so one commit stalled between its append and becoming
+visible holds it back while the other writers keep committing behind it, and
+each checkpoint that runs then finds `wal_replay_lsn` where it was. A
+preempted or page-faulting thread at exactly that point would do it. That is
+a hypothesis: none of the tools here can stall one thread, and adding a hook
+to `src/` to do it is the research code the repo rules keep out. If it holds,
+the test's bound is a statement about scheduling as much as about
+reclamation, and the honest fixes are on the engine side ( reclaim through
+the durable LSN rather than the visible one, if that is sound ), not a looser
+bound.
+
+## 2026-12-05 -- Two more timing failures on a docs-only commit, one of them a missing precondition
+
+Release run 47371108943 ( `f1e8b80`, docs only ) failed two jobs, each in a
+different test, neither of them the log-peak one above.
+
+**Windows: `commit_times_never_invert_under_contention` found "only 0
+commits".** The test reads every commit stamp back out of the `.wal` files
+after closing the database, so it silently assumes that no checkpoint cut the
+log while it ran. It opened with the default policy, whose 60 s interval is
+checked on the commit path against the time of open, and a checkpoint on a
+database that has gone quiet cuts the log to nothing. On the Windows runner
+the `concurrency` binary ran for over five minutes ( 16:09:21 to 16:14:38 in
+the job log ), long enough for this test to cross the interval. Calibrated:
+with `interval_secs: 0` the test fails here with exactly that message, "only 0
+commits were observed"; with the fix it passes. The fix gives the test the
+never-firing policy `the_log_stays_bounded_when_checkpoints_are_rare` already
+uses. The assertions are unchanged; the precondition they rest on is now
+stated. Only `yesno-core/tests/` changed, which Bazel does not compile
+( `yesno-core/BUILD.bazel` globs `src/**` ), so `gate-pg.sh` and
+`gate-mysql.sh` would build identical artifacts and were not run.
+
+**Linux: `a_gap_is_taken_between_shards_and_not_by_the_default_path`**, plain
+checkpoint 200 ms against staggered 308 ms, where the test needs the plain one
+two 60 ms gaps faster. Its third recorded failure: 2026-11-06 in a local gate
+( 1.77 s against 1.43 s ), 2026-12-02 on CI ( release run 46927867326 ), and
+this one. Each time it is fsync jitter between two single-shot checkpoint
+timings. Earlier sessions deliberately kept the bound, so it is left
+unchanged here and put to the maintainer. A candidate that keeps its power:
+compare the staggered call against the **minimum** of several plain
+checkpoints. A default path that slept would make every plain sample at least
+two gaps slower, so the minimum still catches that regression, while one slow
+fsync in one sample no longer fails the test.

@@ -818,11 +818,26 @@ fn commit_times_never_invert_under_contention() {
     const EACH: u64 = 40;
 
     let dir = tmpdir("commit-time-order");
+    // The stamps are read back out of the log, so no checkpoint may cut it
+    // while the writers run. The default policy checkpoints from the commit
+    // path once 60 s have passed since open, and on 2026-12-04 a Windows CI
+    // runner was slow enough to get there: a checkpoint after the last commit
+    // emptied the log and the test found "only 0 commits". Only the interval
+    // trigger was reachable at this size; the rest are disabled with it so the
+    // precondition is stated rather than inferred.
+    let policy = yesno_core::checkpoint::CheckpointPolicy {
+        dirty_bytes: usize::MAX,
+        max_dirty_bytes: usize::MAX,
+        wal_bytes: u64::MAX,
+        interval_secs: u64::MAX,
+        ..Default::default()
+    };
     let db = Arc::new(
         Db::open_with(
             &dir,
             DbOptions {
                 shards: 4,
+                policy,
                 ..Default::default()
             },
         )
