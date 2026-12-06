@@ -58,6 +58,7 @@ pub const OWNS: &[&str] = &[
     "flight_ticket",
     "flight_fetch",
     "flight_put",
+    "flight_remove",
     "flight_txn_begin",
     "flight_txn_stage",
     "flight_txn_commit",
@@ -640,8 +641,10 @@ impl World {
             // Bulk ingest as `( key, ordinal )` pairs, which is `do_put`'s only
             // shape. Two parallel lists rather than a list of tuples: the
             // harness already converts `u64` lists and a tuple list would be a
-            // second conversion for no expressive gain.
-            "flight_put" => {
+            // second conversion for no expressive gain. `flight_remove` is the
+            // same stream under the `remove` descriptor, so a long-running
+            // scenario can hold its live set steady instead of only growing it.
+            "flight_put" | "flight_remove" => {
                 a.exact(3)?;
                 a.no_kwargs()?;
                 let h = a.handle(0)?;
@@ -675,7 +678,12 @@ impl World {
                 let input = arrow_flight::encode::FlightDataEncoderBuilder::new()
                     .with_schema(schema)
                     .with_flight_descriptor(Some(arrow_flight::FlightDescriptor::new_cmd(
-                        yesno_flight::PUT_INSERT.to_vec(),
+                        if verb == "flight_remove" {
+                            yesno_flight::PUT_REMOVE
+                        } else {
+                            yesno_flight::PUT_INSERT
+                        }
+                        .to_vec(),
                     )))
                     .build(futures::stream::iter(vec![Ok(batch)]))
                     .map(|r| r.expect("a locally built batch encodes"));

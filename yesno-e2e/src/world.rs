@@ -146,6 +146,7 @@ pub const NAMES: &[&str] = &[
     "yn_arg",
     "clock_ns",
     "disk_usage",
+    "process_rss",
     "snapshot_bytes_read",
     "archive_bytes_read",
 ];
@@ -1232,6 +1233,34 @@ impl World {
                 ]))
             }
 
+            // This process's resident set, in bytes, from `/proc/self/status`.
+            //
+            // **For a long run, not for one scenario's arithmetic.** Every
+            // server, standby and sidecar a scenario launches runs inside this
+            // process, so the figure is theirs and the harness's together, and
+            // only its trend means anything: a soak asserts that it stops
+            // growing, never what it is. Linux only, because that is where the
+            // soak runs; elsewhere the verb says so rather than returning 0,
+            // which a growth check would read as perfectly flat.
+            "process_rss" => {
+                a.exact(0)?;
+                a.no_kwargs()?;
+                let status = std::fs::read_to_string("/proc/self/status").map_err(|error| {
+                    value_err(format!(
+                        "{verb}(): cannot read /proc/self/status ( Linux only ): {error}"
+                    ))
+                })?;
+                let kib = status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("VmRSS:"))
+                    .and_then(|rest| rest.trim().strip_suffix("kB"))
+                    .and_then(|n| n.trim().parse::<u64>().ok())
+                    .ok_or_else(|| {
+                        value_err(format!("{verb}(): no VmRSS line in /proc/self/status"))
+                    })?;
+                Ok(int_obj(kib * 1024))
+            }
+
             // How many bytes this process has read out of database files to
             // serve base snapshots.
             //
@@ -1570,7 +1599,16 @@ fn disk_usage(root: &std::path::Path) -> std::io::Result<(u64, u64)> {
             if kind.is_dir() {
                 pending.push(entry.path());
             } else if kind.is_file() {
-                let meta = entry.metadata()?;
+                // A live server deletes sealed log generations as it
+                // checkpoints, so a file listed a moment ago may be gone by
+                // now. It holds nothing any more, which is what it counts as;
+                // `soak.py` measured a running leader and failed here once in
+                // 296 cycles.
+                let meta = match entry.metadata() {
+                    Ok(meta) => meta,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                };
                 bytes = bytes.saturating_add(meta.len());
                 allocated = allocated.saturating_add(meta.blocks().saturating_mul(512));
             }

@@ -212,6 +212,14 @@ Keep the journal on a different failure domain from the database directory when
 the deployment permits it, so a data-volume failure does not also erase the
 event stream that reports it.
 
+Budget memory for the journal. The daemon reads the whole event history into
+memory when it starts and keeps it there to replay to subscribers, and the
+history is compacted only when the file would pass 64 MiB. Every start,
+checkpoint and listener change appends events, so a daemon that is restarted or
+checkpointed often holds a little more history after each restart until the
+first compaction. Expect resident memory to climb with the journal file over
+the life of a journal directory and to fall back when it compacts.
+
 The gRPC services and durable journal carry typed Protocol Buffers, not JSON.
 Consumers can request the current state projection, subscribe after a durable
 sequence number, and request promotion, demotion, or graceful shutdown. A

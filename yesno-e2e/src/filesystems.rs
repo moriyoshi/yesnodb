@@ -34,7 +34,10 @@ use crate::world::World;
 pub const OWNS: &[&str] = &[
     "fs_prepare",
     "fs_put",
+    "fs_remove",
     "fs_get",
+    "fs_disk_usage",
+    "fs_server_rss",
     "fs_checkpoint",
     "fs_snapshot_begin",
     "fs_snapshot_count",
@@ -60,6 +63,8 @@ pub const OWNS: &[&str] = &[
 ];
 
 const GUEST_WAIT: Duration = Duration::from_secs(90);
+/// Where the guest's `yesnod` keeps its control-plane event journal.
+const CONTROL_JOURNAL_DIR: &str = "/var/lib/yesno-control";
 // One writer RPC. A cut makes the next one fail at once, as the forwarded port
 // closes with QEMU; this bounds only a guest that stalls without dying.
 const WRITER_RPC_WAIT: Duration = Duration::from_secs(10);
@@ -880,7 +885,7 @@ fn server_config(backend: Backend, wal_cap: usize) -> Result<String, String> {
             "backend = \"lvm\"\nallow_direct_path = true\nlease_ttl_secs = 300\n\n[server.snapshot.lvm]\nsource_mount = \"/mnt/yesno/data\"\nvolume_group = \"yesno-e2e\"\nlogical_volume = \"data\"\nmount_dir = \"/mnt/yesno/snapshots\"\nfilesystem = \"ext4\"\nsnapshot_size_gib = 1\noperation_timeout_secs = 30"
         }
     };
-    let config = make_server_config(backend.data_dir(), "/var/lib/yesno-control", provider);
+    let config = make_server_config(backend.data_dir(), CONTROL_JOURNAL_DIR, provider);
     if wal_cap == 0 {
         return Ok(config);
     }
@@ -1044,6 +1049,12 @@ impl FilesystemState {
                 "install -d /etc/systemd/system/yesno-snapshot-agent.service.d && printf '[Service]\\nSupplementaryGroups={DAEMON_USER}\\n' > /etc/systemd/system/yesno-snapshot-agent.service.d/socket-group.conf && systemctl daemon-reload"
             ))?;
         }
+        // A deployment's configuration is on disk before its daemon runs, so a
+        // power cut can take what the daemon was doing and never the config
+        // file. Without this, `fs_power_cut` before anything else synced the
+        // guest booted a `yesnod` with no `data_dir` -- found by
+        // `filesystems/soak.py`, whose first cut came before any writer ran.
+        self.vm_mut()?.command("sync")?;
         self.vm_mut()?.command("systemctl start yesnod.service")?;
         if backend == Backend::Lvm {
             self.vm_mut()?
@@ -1315,6 +1326,69 @@ impl FilesystemState {
             }
             std::thread::sleep(Duration::from_millis(250));
         }
+    }
+
+    /// Remove `( key, ordinal )` pairs through the forwarded Flight port.
+    ///
+    /// From the host, like the power-loss writer, because the guest's `yesno`
+    /// CLI has no remove command. A long run needs one: a live set that only
+    /// grows cannot show whether space stops growing.
+    fn remove(&mut self, key: u64, ordinals: Vec<u64>) -> Result<u64, String> {
+        let endpoint = format!("http://127.0.0.1:{}", self.vm()?.flight_port);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("cannot start a client runtime: {e}"))?;
+        runtime.block_on(async {
+            let mut client = tokio::time::timeout(
+                WRITER_RPC_WAIT,
+                yesno_flight::YesnoClient::connect(endpoint),
+            )
+            .await
+            .map_err(|_| "connecting timed out".to_owned())?
+            .map_err(|e| format!("cannot connect: {e}"))?;
+            tokio::time::timeout(
+                WRITER_RPC_WAIT,
+                client.remove(ordinals.into_iter().map(|ordinal| (key, ordinal))),
+            )
+            .await
+            .map_err(|_| "remove timed out".to_owned())?
+            .map_err(|e| format!("remove failed: {e}"))
+        })
+    }
+
+    /// The data directory's apparent and allocated bytes, from `du` in the
+    /// guest, so a long run can watch the space a real `yesnod` keeps.
+    ///
+    /// The control journal is reported beside it, because `yesnod` reads that
+    /// whole history into memory at start, so it is the first suspect when the
+    /// daemon's resident set grows across restarts.
+    fn disk_usage(&mut self) -> Result<(u64, u64, u64), String> {
+        let dir = self.vm()?.backend.data_dir();
+        let output = self.vm_mut()?.command(&format!(
+            "du -s -B1 --apparent-size {dir} | cut -f1 && du -s -B1 {dir} | cut -f1 && \
+             du -s -B1 --apparent-size {CONTROL_JOURNAL_DIR} | cut -f1"
+        ))?;
+        let mut numbers = output
+            .lines()
+            .filter_map(|line| line.trim().parse::<u64>().ok());
+        match (numbers.next(), numbers.next(), numbers.next()) {
+            (Some(bytes), Some(allocated), Some(journal)) => Ok((bytes, allocated, journal)),
+            _ => Err(format!("du printed something unexpected: {output}")),
+        }
+    }
+
+    /// `yesnod`'s own resident set, in bytes. Unlike `process_rss` in the
+    /// in-process harness this is one daemon's, measured in its own process.
+    fn server_rss(&mut self) -> Result<u64, String> {
+        let output = self.vm_mut()?.command(
+            "awk '/^VmRSS/{print $2}' /proc/$(systemctl show -p MainPID --value yesnod.service)/status",
+        )?;
+        output
+            .trim()
+            .parse::<u64>()
+            .map(|kib| kib * 1024)
+            .map_err(|error| format!("cannot read yesnod's VmRSS from '{output}': {error}"))
     }
 
     fn get(&mut self, key: u64) -> Result<Vec<u64>, String> {
@@ -1878,6 +1952,40 @@ impl World {
                     .and_then(|vm| vm.command(&command))
                     .map_err(|error| fs_err(verb, error))?;
                 Ok(whole_obj(ordinals.len()))
+            }
+            "fs_remove" => {
+                a.exact(2)?;
+                a.no_kwargs()?;
+                let key = a.u64(0)?;
+                let ordinals = a.u64_list(1)?;
+                if ordinals.is_empty() {
+                    return Err(value_err(format!("{verb}(): nothing to remove")));
+                }
+                self.filesystems
+                    .remove(key, ordinals)
+                    .map(int_obj)
+                    .map_err(|error| fs_err(verb, error))
+            }
+            "fs_disk_usage" => {
+                a.exact(0)?;
+                a.no_kwargs()?;
+                let (bytes, allocated, journal) = self
+                    .filesystems
+                    .disk_usage()
+                    .map_err(|error| fs_err(verb, error))?;
+                Ok(dict(vec![
+                    ("bytes", int_obj(bytes)),
+                    ("allocated", int_obj(allocated)),
+                    ("journal_bytes", int_obj(journal)),
+                ]))
+            }
+            "fs_server_rss" => {
+                a.exact(0)?;
+                a.no_kwargs()?;
+                self.filesystems
+                    .server_rss()
+                    .map(int_obj)
+                    .map_err(|error| fs_err(verb, error))
             }
             "fs_get" => {
                 a.exact(1)?;

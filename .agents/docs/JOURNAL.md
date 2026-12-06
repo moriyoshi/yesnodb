@@ -8457,3 +8457,116 @@ at that calibration patched a line `cargo fmt` had already reflowed, so the
 patch missed and the test "passed" against unmodified code; the second patched
 the formatted line. A calibration that does not fail has to be checked for
 having applied at all.
+
+## 2026-12-06 -- Power loss on ZFS and Btrfs, and a first soak driver
+
+**Power loss on every backend.** `e2e/filesystems/power_loss.py` loops over
+LVM, ZFS and Btrfs, three cuts each, in one guest per backend; all nine cuts
+kept every acknowledged ordinal and produced no phantom. The calibration from
+the LVM arm was repeated per backend with the same uncommitted harness patch
+( a preloaded shim making `fsync`, `fdatasync`, `msync` and `sync_file_range`
+return 0 ): ZFS lost 56 acknowledged ordinals and Btrfs 55, each in its first
+round. So the copy-on-write backends are not passing because their transaction
+groups happen to commit in time; they pass because the flushes are honoured.
+
+**The soak driver.** `e2e/scenarios/soak.py`: a leader, a read-serving standby
+and an archive sidecar, a fixed live window per key ( inserts at the top,
+removes at the bottom through the new `flight_remove` ), with restarts,
+failovers and archive restores on schedules, every key compared with a Python
+list after every cycle on the leader, the standby, a promoted node and each
+restored copy. A marker key takes one commit per archive start, because a
+checkpoint with nothing dirty is not observed as a recovery root. The new
+`process_rss` verb reads `VmRSS`. 600 cycles ( 200 restarts, 200 failovers,
+300 restores ) found no oracle difference.
+
+**What the soak found, and what it cannot find.**
+
+- *Space under in-process restarts.* Restarting every second cycle grew the
+  leader from 0.6 MiB to 38 MiB in 247 cycles and slowed the run until it hit
+  its time limit; without restarts the floor held at 0.46-0.59 MiB for 300
+  cycles. Reproduced in `yesno-core` alone ( scratch crate
+  `.agents-workspace/tmp/reopen-growth` ): reopening every second cycle left
+  218 free slabs unused at cycle 100 and grew the images to 12 MiB by cycle
+  300, against 164 KiB without reopens. **This is the documented cost in
+  `Allocator::new_slab_for`**: a process that reopens a directory it opened
+  before neither reuses nor punches the slabs inherited at that open, so that
+  a container that outlived the previous instance cannot be overwritten. A
+  daemon opens once and strands nothing. So the soak's allocation trend is
+  asserted only when no node was reopened, and soaking restarts needs separate
+  `yesnod` processes. The 8 MiB swings are the two preallocated WAL files,
+  which is why allocation is compared by its minimum.
+- *Memory under restores.* Without restores the harness held 50-53 MiB for
+  300 cycles. With them it grew 0.1-1.4 MiB per cycle, varying between runs.
+  A probe isolates the restore path and shows the retained amount growing
+  with the archive's WAL; filed as
+  `in-process-restore-memory-grows-with-the-archive`.
+- *A harness race.* `disk_usage` failed once in 296 cycles when a sealed WAL
+  generation was deleted between the directory listing and its `stat`. A file
+  that vanished mid-walk now counts as nothing.
+
+## 2026-12-06 -- The restore memory growth is allocator retention, not a leak
+
+The soak's one leak candidate, resident memory that grew with each archive
+restore run inside the harness, was profiled before it was filed for long.
+
+**Isolated first.** A probe scenario ( `.agents-workspace/tmp/restore-rss/` )
+archives a leader once and then restores it N times. Listing restore windows
+N times is flat. Restoring grows the process: about 30 KiB per restore
+against a one-commit archive, about 105 KiB against 400 commits, with the
+level 30 MB higher. Opening, writing and closing 300 fresh databases in one
+process is flat at 4 MiB, so it is not `Db`.
+
+**Threads are steady.** The first massif run died at valgrind's 500-thread
+limit, which looked like a thread leak and is not: sampled natively, the
+process holds 7 threads before the restores and 69 from the first restore to
+the last. Tokio's blocking pool grows once, to about 60 threads, and resident
+memory jumps 40 -> 170 MiB at that moment.
+
+**The heap is flat.** Under massif ( `--max-threads=2000`, 40 restores of a
+100-commit archive ) the live heap peaks at about 9 MB during a restore, most
+of it tokio's 2 MiB `tokio::fs` read buffers on blocking threads, and returns
+to 0.9-1.1 MB after every one, with no upward trend. So nothing is retained;
+the resident growth is glibc keeping freed memory in per-thread arenas, which
+is also why `MALLOC_ARENA_MAX=2` halved the soak's level. The residual slope
+under two arenas ( about 70 KiB per cycle ) is the same mechanism at a smaller
+scale. If a long-running process ever needs it bounded, the levers are an
+arena cap in the image, a different allocator, or reusing read buffers rather
+than `tokio::fs` reads; none is justified by a one-shot `yesnoctl restore`.
+
+## 2026-12-07 -- A soak of one deployed daemon, in the guest
+
+`e2e/scenarios/soak.py` runs its nodes inside the harness, so its restarts
+are reopens in one process and strand inherited slabs by design. The question
+it could not answer -- does a *restarted daemon* keep a steady live set in
+steady space -- needed real processes, and the QEMU guest already has one.
+
+**`e2e/filesystems/soak.py`.** ext4 on LVM, a fixed window per key ( inserts
+through the guest CLI, removes through the new `fs_remove`, which uses the
+Rust Flight client over the forwarded port because the CLI has no remove ),
+one checkpoint per cycle, `systemctl` kill-and-restart every second cycle and
+a power cut every fifth, every key compared with a Python list after each
+cycle, restart and cut. Two more verbs: `fs_disk_usage` ( `du` of the data
+directory and of the control journal, in the guest ) and `fs_server_rss`
+( `yesnod`'s own `VmRSS` ). The default size runs in `gate-filesystems.sh` in
+about 10 s.
+
+**Results, 300 cycles ( 120 restarts, 60 power cuts ).** No oracle
+difference. The data directory settled at 132 KiB by cycle 90 and never moved
+again: a restarted daemon reuses what was freed before the restart, which is
+the production half of the stranding question and the answer it should have.
+
+**A harness defect it found.** Its first power cut came before anything had
+run `sync`, and the guest came back with an empty `yesnod` configuration
+( "no database directory" ). `fs_prepare` wrote the config and started the
+daemon without syncing, and `power_loss.py` never noticed because its writer
+syncs before racing. `fs_prepare` now syncs before starting `yesnod`: a
+deployment's configuration is durable before its daemon runs.
+
+**What it surfaced.** `yesnod`'s resident set right after a restart crept
+upward, 17.7 -> 18.9 MiB over 120 cycles, although every restart is a new
+process. The control journal grew alongside, 2 KiB -> 204 KiB, and `EventHub`
+reads all of it into memory at start and keeps it until the file would pass
+64 MiB. The memory grew faster than the file ( ~10 KiB against 1.7 KiB per
+cycle ), so the attribution is plausible and not proven; filed as
+`control-journal-is-held-in-memory`. The operator guide now says to budget
+memory for the journal, stating only what the code shows.
