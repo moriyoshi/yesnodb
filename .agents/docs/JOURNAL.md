@@ -8667,3 +8667,31 @@ disk count. And a seeded subset drawn from the low bit of xorshift kept 7 of
 
 **Not modelled.** Reordering across a flush, which a drive may not do; ZFS
 and Btrfs under the same log ( ext4 only ); Windows.
+
+## 2026-12-07: ZFS and Btrfs under the write log
+
+`device_cache.py` now runs on `logwrites-ext4`, `logwrites-zfs` and
+`logwrites-btrfs`, the filesystems `power_loss.py` runs on: 24 states pass in
+~77 s. Each setup checks, before any data is written, that the filesystem is
+on `/dev/mapper/logged` and not on the disk under it, because ZFS and Btrfs
+find devices by scanning and both disks carry the same signature; a
+filesystem that opened the raw disk would write around the log.
+
+**What the logs look like.** After the daemon starts, ext4 logs 89 cached
+writes against 21 flushes and 29 FUA writes; ZFS 178 cached writes and 35
+flushes with no FUA at all, so its cache-loss points hold 34-56 writes no
+flush had covered, against 6-7 on ext4; Btrfs 162 cached writes, 31 flushes
+and 31 FUA writes. Btrfs leaves one write that no flush follows after
+unmounting, which the target logs only when it is removed, after the
+scenario's closing mark; the stop now accepts writes that are neither flush
+nor FUA after that mark, since they promise nothing.
+
+**Calibration, per new arm, with the `fsync` family preloaded as no-ops.**
+Btrfs fails at its first state with all acknowledged ordinals lost. ZFS
+passes its first three states, all late in the log, because its own
+transaction-group commit wrote the data out within seconds whatever the
+daemon did; it then fails at the state just after the first
+acknowledgement, where `yesnod` refuses to start with "both manifest slots
+are unreadable". That is the daemon declining a database whose creation never
+reached the disk, rather than serving it empty, and it fails the test as it
+should.

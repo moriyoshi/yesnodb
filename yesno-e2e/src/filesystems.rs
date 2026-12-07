@@ -87,11 +87,79 @@ enum Backend {
     Zfs,
     Btrfs,
     Lvm,
-    /// ext4 on a `dm-log-writes` device: every write, flush and FUA the data
-    /// disk receives is recorded on a second disk, so the harness can rebuild
-    /// what a device with a volatile write cache could hold after a power
-    /// loss at any point. No snapshot provider.
-    LogWrites,
+    /// A filesystem on a `dm-log-writes` device: every write, flush and FUA
+    /// the data disk receives is recorded on a second disk, so the harness
+    /// can rebuild what a device with a volatile write cache could hold after
+    /// a power loss at any point. No snapshot provider.
+    LogWrites(LoggedFs),
+}
+
+/// The filesystem the `logwrites-*` backends put on the logged device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoggedFs {
+    Ext4,
+    Zfs,
+    Btrfs,
+}
+
+impl LoggedFs {
+    /// Make the filesystem on `/dev/mapper/logged` and mount it at the data
+    /// directory. The log covers the device from its first write, so
+    /// replaying it onto zeroes rebuilds the filesystem too; the discard
+    /// switches keep `mkfs` from logging a discard of the whole device, and
+    /// ext4's `lazy_*_init=0` keeps the kernel's background zeroing out of
+    /// the stretch of log the daemon's writes are in.
+    fn make(self) -> &'static str {
+        match self {
+            Self::Ext4 => {
+                "mkfs.ext4 -q -E nodiscard,lazy_itable_init=0,lazy_journal_init=0 /dev/mapper/logged && mkdir -p /mnt/yesno/data && mount /dev/mapper/logged /mnt/yesno/data"
+            }
+            Self::Zfs => {
+                "modprobe zfs && zpool create -f -m /mnt/yesno/data yesno-logged /dev/mapper/logged"
+            }
+            Self::Btrfs => {
+                "modprobe btrfs && mkfs.btrfs -q -f -K /dev/mapper/logged && mkdir -p /mnt/yesno/data && mount /dev/mapper/logged /mnt/yesno/data"
+            }
+        }
+    }
+
+    /// Fail unless the mounted filesystem is the logged device, not the disk
+    /// under it. Btrfs and ZFS find their devices by scanning, and the two
+    /// carry the same signature; a filesystem that opened the raw disk would
+    /// write around the log and every state built from it would be stale.
+    fn verify(self) -> &'static str {
+        match self {
+            Self::Ext4 => "test \"$(findmnt -n -o SOURCE /mnt/yesno/data)\" = /dev/mapper/logged",
+            Self::Zfs => "zpool status -P yesno-logged | grep -q /dev/mapper/logged",
+            Self::Btrfs => {
+                "btrfs filesystem show /mnt/yesno/data | grep -Eq '/dev/(mapper/logged|dm-[0-9]+)$'"
+            }
+        }
+    }
+
+    /// Release the device so the log can be closed: what this flushes is the
+    /// last stretch of the log.
+    fn detach(self) -> &'static str {
+        match self {
+            Self::Ext4 | Self::Btrfs => "umount /mnt/yesno/data",
+            Self::Zfs => "zpool export yesno-logged",
+        }
+    }
+
+    /// Mount a rebuilt device, which the replay guest sees as its data disk.
+    fn attach(self) -> &'static str {
+        match self {
+            Self::Ext4 => {
+                "mkdir -p /mnt/yesno/data && mount /dev/disk/by-id/virtio-data /mnt/yesno/data"
+            }
+            // `-f`: every state before the export looks like a pool another
+            // host still has open.
+            Self::Zfs => "modprobe zfs && zpool import -f -d /dev/disk/by-id yesno-logged",
+            Self::Btrfs => {
+                "modprobe btrfs && mkdir -p /mnt/yesno/data && mount /dev/disk/by-id/virtio-data /mnt/yesno/data"
+            }
+        }
+    }
 }
 
 impl Backend {
@@ -100,9 +168,11 @@ impl Backend {
             "zfs" => Ok(Self::Zfs),
             "btrfs" => Ok(Self::Btrfs),
             "lvm" => Ok(Self::Lvm),
-            "logwrites" => Ok(Self::LogWrites),
+            "logwrites-ext4" => Ok(Self::LogWrites(LoggedFs::Ext4)),
+            "logwrites-zfs" => Ok(Self::LogWrites(LoggedFs::Zfs)),
+            "logwrites-btrfs" => Ok(Self::LogWrites(LoggedFs::Btrfs)),
             other => Err(value_err(format!(
-                "fs_prepare(): backend must be 'zfs', 'btrfs', 'lvm', or 'logwrites', got '{other}'"
+                "fs_prepare(): backend must be 'zfs', 'btrfs', 'lvm', or 'logwrites-' and one of 'ext4', 'zfs', 'btrfs', got '{other}'"
             ))),
         }
     }
@@ -112,7 +182,9 @@ impl Backend {
             Self::Zfs => "zfs",
             Self::Btrfs => "btrfs",
             Self::Lvm => "lvm",
-            Self::LogWrites => "logwrites",
+            Self::LogWrites(LoggedFs::Ext4) => "logwrites-ext4",
+            Self::LogWrites(LoggedFs::Zfs) => "logwrites-zfs",
+            Self::LogWrites(LoggedFs::Btrfs) => "logwrites-btrfs",
         }
     }
 
@@ -121,7 +193,7 @@ impl Backend {
             Self::Zfs => "/var/lib/yesno",
             Self::Btrfs => "/mnt/yesno/data",
             Self::Lvm => "/mnt/yesno/data",
-            Self::LogWrites => "/mnt/yesno/data",
+            Self::LogWrites(_) => "/mnt/yesno/data",
         }
     }
 
@@ -130,7 +202,7 @@ impl Backend {
             Self::Zfs => "/var/lib/yesno-restore/data",
             Self::Btrfs => "/mnt/yesno/restored",
             Self::Lvm => "/mnt/yesno/restored",
-            Self::LogWrites => "/mnt/yesno/restored",
+            Self::LogWrites(_) => "/mnt/yesno/restored",
         }
     }
 
@@ -149,7 +221,7 @@ impl Backend {
             Self::Btrfs => format!(
                 "chown {DAEMON_USER}:{DAEMON_USER} /mnt/yesno /mnt/yesno/data /mnt/yesno/snapshots"
             ),
-            Self::Lvm | Self::LogWrites => {
+            Self::Lvm | Self::LogWrites(_) => {
                 format!("chown {DAEMON_USER}:{DAEMON_USER} /mnt/yesno/data")
             }
         }
@@ -360,7 +432,7 @@ impl Vm {
             Backend::Zfs => self.command("zfs list -H -t snapshot -o name -r yesno-e2e")?,
             Backend::Btrfs => self.command("btrfs subvolume list -o /mnt/yesno/snapshots")?,
             Backend::Lvm => self.command("lvs --noheadings -o lv_name yesno-e2e")?,
-            Backend::LogWrites => {
+            Backend::LogWrites(_) => {
                 return Err("the logwrites guest has no snapshot provider".into());
             }
         };
@@ -758,6 +830,7 @@ struct WriteLog {
     block: u64,
     entries: Vec<LoggedWrite>,
     root_overlay: PathBuf,
+    fs: LoggedFs,
 }
 
 fn read_u64(bytes: &[u8], at: usize) -> u64 {
@@ -1193,7 +1266,7 @@ fn server_config(backend: Backend, wal_cap: usize) -> Result<String, String> {
         Backend::Btrfs => {
             "backend = \"btrfs\"\nbtrfs_snapshot_dir = \"/mnt/yesno/snapshots\"\nallow_direct_path = true\nlease_ttl_secs = 300"
         }
-        Backend::LogWrites => "backend = \"disabled\"",
+        Backend::LogWrites(_) => "backend = \"disabled\"",
         Backend::Lvm => {
             "backend = \"lvm\"\nallow_direct_path = true\nlease_ttl_secs = 300\n\n[server.snapshot.lvm]\nsource_mount = \"/mnt/yesno/data\"\nvolume_group = \"yesno-e2e\"\nlogical_volume = \"data\"\nmount_dir = \"/mnt/yesno/snapshots\"\nfilesystem = \"ext4\"\nsnapshot_size_gib = 1\noperation_timeout_secs = 30"
         }
@@ -1288,12 +1361,16 @@ impl FilesystemState {
         // its data disk is small: `mkfs.ext4` writes every inode table up
         // front, and a 4 GiB disk would log 64 MiB of them before the daemon
         // starts.
-        let data_size = if backend == Backend::LogWrites {
+        let logged = match backend {
+            Backend::LogWrites(fs) => Some(fs),
+            _ => None,
+        };
+        let data_size = if logged.is_some() {
             LOGWRITES_DATA_SIZE
         } else {
             "4G"
         };
-        let log_disk = (backend == Backend::LogWrites).then(|| root.join("logwrites-log.raw"));
+        let log_disk = logged.map(|_| root.join(format!("{}-log.raw", backend.name())));
         if let Some(log_disk) = &log_disk {
             checked_output(
                 "qemu-img log disk creation",
@@ -1337,29 +1414,26 @@ impl FilesystemState {
             flight_port,
             control_port,
         )?;
-        let setup = match backend {
+        let setup: String = match backend {
             Backend::Zfs => {
-                "modprobe zfs && zpool create -f -m /var/lib/yesno yesno-e2e /dev/disk/by-id/virtio-data && zfs set snapdir=visible yesno-e2e && zfs create -o mountpoint=/var/lib/yesno-restore yesno-e2e/restore"
+                "modprobe zfs && zpool create -f -m /var/lib/yesno yesno-e2e /dev/disk/by-id/virtio-data && zfs set snapdir=visible yesno-e2e && zfs create -o mountpoint=/var/lib/yesno-restore yesno-e2e/restore".to_owned()
             }
             // `user_subvol_rm_allowed` is not decoration: without it an
             // unprivileged owner can create a subvolume but never delete one,
             // so lease release and startup reconciliation would both fail.
             Backend::Btrfs => {
-                "modprobe btrfs && mkfs.btrfs -f /dev/disk/by-id/virtio-data && mkdir -p /mnt/yesno && mount -o user_subvol_rm_allowed /dev/disk/by-id/virtio-data /mnt/yesno && btrfs subvolume create /mnt/yesno/data && mkdir -p /mnt/yesno/snapshots"
+                "modprobe btrfs && mkfs.btrfs -f /dev/disk/by-id/virtio-data && mkdir -p /mnt/yesno && mount -o user_subvol_rm_allowed /dev/disk/by-id/virtio-data /mnt/yesno && btrfs subvolume create /mnt/yesno/data && mkdir -p /mnt/yesno/snapshots".to_owned()
             }
             Backend::Lvm => {
-                "modprobe dm_snapshot && pvcreate -ff -y /dev/disk/by-id/virtio-data && vgcreate yesno-e2e /dev/disk/by-id/virtio-data && lvcreate -L 2G -n data yesno-e2e && mkfs.ext4 -q /dev/yesno-e2e/data && mkdir -p /mnt/yesno/data /mnt/yesno/snapshots && mount /dev/yesno-e2e/data /mnt/yesno/data"
+                "modprobe dm_snapshot && pvcreate -ff -y /dev/disk/by-id/virtio-data && vgcreate yesno-e2e /dev/disk/by-id/virtio-data && lvcreate -L 2G -n data yesno-e2e && mkfs.ext4 -q /dev/yesno-e2e/data && mkdir -p /mnt/yesno/data /mnt/yesno/snapshots && mount /dev/yesno-e2e/data /mnt/yesno/data".to_owned()
             }
-            // The log covers the device from its first write, so replaying it
-            // onto zeroes rebuilds the filesystem too. `nodiscard` keeps
-            // `mkfs` from logging a discard of the whole device, and the two
-            // `lazy_*_init=0` keep the kernel's background zeroing out of the
-            // log the daemon's writes are in.
-            Backend::LogWrites => {
-                "modprobe dm-log-writes && dmsetup create logged --table \"0 $(blockdev --getsz /dev/disk/by-id/virtio-data) log-writes /dev/disk/by-id/virtio-data /dev/disk/by-id/virtio-log\" && mkfs.ext4 -q -E nodiscard,lazy_itable_init=0,lazy_journal_init=0 /dev/mapper/logged && mkdir -p /mnt/yesno/data && mount /dev/mapper/logged /mnt/yesno/data"
-            }
+            Backend::LogWrites(fs) => format!(
+                "modprobe dm-log-writes && dmsetup create logged --table \"0 $(blockdev --getsz /dev/disk/by-id/virtio-data) log-writes /dev/disk/by-id/virtio-data /dev/disk/by-id/virtio-log\" && {} && {}",
+                fs.make(),
+                fs.verify()
+            ),
         };
-        self.vm_mut()?.command(setup)?;
+        self.vm_mut()?.command(&setup)?;
         // The daemon owns its runtime and journal directories because it can
         // no longer create them under a root-owned /var/lib.
         self.vm_mut()?.command(&format!(
@@ -2210,13 +2284,13 @@ impl FilesystemState {
     /// `yesnod` alone cannot show because the guest kernel would still hold
     /// its writes. What QEMU itself had written is in the host's page cache
     /// and survives, so this models a device that keeps everything it was
-    /// handed. A drive that loses what its own cache held is the `logwrites`
-    /// backend's job ( `fs_logwrites_replay` ).
+    /// handed. A drive that loses what its own cache held is the
+    /// `logwrites-*` backends' job ( `fs_logwrites_replay` ).
     fn power_cut(&mut self, root: &Path) -> Result<(), String> {
         if self.archive_running {
             return Err("stop the archive sidecar before cutting the power".into());
         }
-        if self.vm()?.backend == Backend::LogWrites {
+        if matches!(self.vm()?.backend, Backend::LogWrites(_)) {
             return Err(
                 "the logwrites guest is not power-cut: end it with fs_logwrites_stop() and build crash states with fs_logwrites_replay()".into(),
             );
@@ -2251,7 +2325,7 @@ impl FilesystemState {
             Backend::Lvm => {
                 "modprobe dm_snapshot && vgchange -ay yesno-e2e && mkdir -p /mnt/yesno/data && (mountpoint -q /mnt/yesno/data || mount /dev/yesno-e2e/data /mnt/yesno/data)"
             }
-            Backend::LogWrites => unreachable!("refused above"),
+            Backend::LogWrites(_) => unreachable!("refused above"),
         };
         self.vm_mut()?.command(remount)?;
         self.vm_mut()?
@@ -2268,8 +2342,8 @@ impl FilesystemState {
     /// Record a named mark in the write log, after every write that had
     /// completed and been flushed by now.
     fn logwrites_mark(&mut self, name: &str) -> Result<(), String> {
-        if self.vm()?.backend != Backend::LogWrites {
-            return Err("marks need the logwrites backend".into());
+        if !matches!(self.vm()?.backend, Backend::LogWrites(_)) {
+            return Err("marks need a logwrites backend".into());
         }
         if name.is_empty()
             || name.len() > 64
@@ -2287,9 +2361,9 @@ impl FilesystemState {
     /// Stop the daemon, unmount, close the log and power the guest off, then
     /// parse the log. Returns each entry's kind.
     fn logwrites_stop(&mut self) -> Result<Vec<String>, String> {
-        if self.vm()?.backend != Backend::LogWrites {
-            return Err("fs_logwrites_stop() needs the logwrites backend".into());
-        }
+        let Backend::LogWrites(fs) = self.vm()?.backend else {
+            return Err("fs_logwrites_stop() needs a logwrites backend".into());
+        };
         if self.writer.is_some() || self.archive_running {
             return Err("stop the writer and the archive sidecar first".into());
         }
@@ -2297,9 +2371,10 @@ impl FilesystemState {
         // The closing mark updates the log's super block, which the target
         // rewrites only on a mark or a FUA write, so the entry count covers
         // everything unmounting flushed.
-        let status = self.vm_mut()?.command(
-            "umount /mnt/yesno/data && dmsetup message logged 0 mark end && dmsetup status logged && dmsetup remove logged && sync",
-        )?;
+        let status = self.vm_mut()?.command(&format!(
+            "{} && dmsetup message logged 0 mark end && dmsetup status logged && dmsetup remove logged && sync",
+            fs.detach()
+        ))?;
         let vm = self.vm.take().ok_or("no filesystem guest")?;
         let path = vm
             .log_disk
@@ -2311,11 +2386,14 @@ impl FilesystemState {
         let mut file = File::open(&path)
             .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
         let (block, entries) = parse_write_log(&mut file)?;
-        // Removing the target appends its own `dm-log-writes-end` mark.
-        let closing = entries
-            .iter()
-            .rev()
-            .find(|entry| entry.mark.as_deref() != Some("dm-log-writes-end"));
+        // Removing the target logs whatever completed without a flush after
+        // it ( Btrfs leaves one write so after unmounting ), then appends its
+        // own `dm-log-writes-end` mark. Neither is a flush or FUA, so the
+        // closing mark still bounds every durability promise in the log.
+        let closing = entries.iter().rev().find(|entry| {
+            entry.mark.as_deref() != Some("dm-log-writes-end")
+                && (entry.is_mark() || entry.flags & (LOG_FLUSH | LOG_FUA) != 0)
+        });
         if closing.and_then(|entry| entry.mark.as_deref()) != Some("end") {
             let tail: Vec<_> = entries
                 .iter()
@@ -2335,6 +2413,7 @@ impl FilesystemState {
             block,
             entries,
             root_overlay,
+            fs,
         });
         Ok(kinds)
     }
@@ -2382,11 +2461,12 @@ impl FilesystemState {
                 .output()
                 .map_err(|error| format!("cannot start qemu-img: {error}"))?,
         )?;
+        let fs = log.fs;
         let flight_port = free_port()?;
         let control_port = free_port()?;
         self.boot(
             root,
-            Backend::LogWrites,
+            Backend::LogWrites(fs),
             GuestDisks {
                 root: &overlay,
                 data: &device,
@@ -2396,7 +2476,8 @@ impl FilesystemState {
             control_port,
         )?;
         self.vm_mut()?.command(&format!(
-            "mkdir -p /mnt/yesno/data && mount /dev/disk/by-id/virtio-data /mnt/yesno/data && install -d -m 0755 -o {DAEMON_USER} -g {DAEMON_USER} /run/yesno && systemctl start yesnod.service"
+            "{} && install -d -m 0755 -o {DAEMON_USER} -g {DAEMON_USER} /run/yesno && systemctl start yesnod.service",
+            fs.attach()
         ))?;
         self.wait_server(SERVER_WAIT)?;
         Ok(state)
