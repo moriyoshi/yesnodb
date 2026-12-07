@@ -6,6 +6,13 @@
 //! its live cursor without delaying a checkpoint or a role transition, and can
 //! resume from the journal by sequence.
 //!
+//! The hub keeps the history a subscriber can resume from in memory, as the
+//! journal's own encoded frames, and decodes them only to replay them. Holding
+//! them decoded cost 3.5 times the file ( measured 2026-12-07: 222 MiB for a
+//! journal at the 64 MiB compaction threshold ), so an old journal directory
+//! made a daemon's resident set several times its history. Encoded, the hub
+//! holds about the file's size, which the compaction threshold bounds.
+//!
 //! Lifecycle control and physical replication share one service surface across
 //! its TCP and Unix listeners. Ordered, pg_hba-style authorization rows select
 //! the connection channel before keeping observation, administration, and
@@ -73,11 +80,100 @@ struct Journal {
     max_bytes: usize,
 }
 
+/// The journal's frames as they are on disk, and where each one starts.
+///
+/// Sequences are contiguous ( `Journal::open` refuses a gap and `publish`
+/// assigns the next one ), so the frame for sequence `s` is the one at index
+/// `s - first`.
+struct History {
+    frames: Vec<u8>,
+    starts: Vec<usize>,
+    first: u64,
+}
+
+impl History {
+    fn next_sequence(&self) -> u64 {
+        if self.starts.is_empty() {
+            1
+        } else {
+            self.first + self.starts.len() as u64
+        }
+    }
+
+    fn oldest(&self) -> u64 {
+        if self.starts.is_empty() {
+            1
+        } else {
+            self.first
+        }
+    }
+
+    fn head(&self) -> u64 {
+        self.next_sequence() - 1
+    }
+
+    fn push(&mut self, sequence: u64, frame: &[u8]) {
+        if self.starts.is_empty() {
+            self.first = sequence;
+        } else {
+            debug_assert_eq!(sequence, self.next_sequence());
+        }
+        self.starts.push(self.frames.len());
+        self.frames.extend_from_slice(frame);
+    }
+
+    fn clear(&mut self) {
+        self.frames.clear();
+        self.starts.clear();
+    }
+
+    /// A copy of the frames after `after_sequence`.
+    fn replay(&self, after_sequence: u64) -> Replay {
+        let skip = after_sequence
+            .saturating_add(1)
+            .saturating_sub(self.first)
+            .min(self.starts.len() as u64) as usize;
+        let from = self.starts.get(skip).copied().unwrap_or(self.frames.len());
+        Replay {
+            frames: self.frames[from..].to_vec(),
+        }
+    }
+}
+
+/// Encoded frames copied out of the hub for one subscriber, decoded one at a
+/// time as they are sent.
+struct Replay {
+    frames: Vec<u8>,
+}
+
+impl Replay {
+    fn events(&self) -> impl Iterator<Item = Result<pb::EventEnvelope, prost::DecodeError>> + '_ {
+        let mut at = 0usize;
+        std::iter::from_fn(move || {
+            if at >= self.frames.len() {
+                return None;
+            }
+            let len = u32::from_le_bytes(self.frames[at + 4..at + 8].try_into().unwrap()) as usize;
+            let payload = &self.frames[at + FRAME_HEADER..at + FRAME_HEADER + len];
+            at += FRAME_HEADER + len;
+            Some(pb::EventEnvelope::decode(payload))
+        })
+    }
+
+    #[cfg(test)]
+    fn decoded(&self) -> Vec<pb::EventEnvelope> {
+        self.events().map(Result::unwrap).collect()
+    }
+}
+
 impl Journal {
+    /// Open and validate the journal, handing every recovered event to
+    /// `recovered` and keeping the valid frames as the `History`.
     fn open(
         dir: &Path,
         max_bytes: usize,
-    ) -> Result<(Journal, Vec<pb::EventEnvelope>, Vec<u8>), BoxError> {
+        mut recovered: impl FnMut(&pb::EventEnvelope),
+    ) -> Result<(Journal, History, Vec<u8>), BoxError> {
         std::fs::create_dir_all(dir)?;
         let node_id = load_or_create_node_id(&dir.join("NODE_ID"))?;
         let path = dir.join("events.yev");
@@ -93,9 +189,16 @@ impl Journal {
             file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
 
-        let mut bytes = Vec::new();
+        // Reserve the compaction threshold once, so that appends up to it never
+        // reallocate ( a doubling `Vec` would hold twice the history just after
+        // a growth ). Pages past the file's end are not touched until an event
+        // is appended, so this is address space, not resident memory.
+        let on_disk = file.metadata()?.len() as usize;
+        let mut bytes = Vec::with_capacity(on_disk.max(max_bytes));
         file.read_to_end(&mut bytes)?;
-        let mut events: Vec<pb::EventEnvelope> = Vec::new();
+        let mut starts: Vec<usize> = Vec::new();
+        let mut first = 0u64;
+        let mut previous: Option<u64> = None;
         let mut at = 0usize;
         let mut truncate_at = None;
 
@@ -133,17 +236,22 @@ impl Journal {
                 )
                 .into());
             }
-            if let Some(previous) = events.last() {
-                let expected = previous.sequence.saturating_add(1);
-                if event.sequence != expected {
-                    return Err(format!(
-                        "control journal sequence {} follows {}, expected {}",
-                        event.sequence, previous.sequence, expected
-                    )
-                    .into());
+            match previous {
+                Some(previous) => {
+                    let expected = previous.saturating_add(1);
+                    if event.sequence != expected {
+                        return Err(format!(
+                            "control journal sequence {} follows {}, expected {}",
+                            event.sequence, previous, expected
+                        )
+                        .into());
+                    }
                 }
+                None => first = event.sequence,
             }
-            events.push(event);
+            previous = Some(event.sequence);
+            recovered(&event);
+            starts.push(at);
             at = end;
         }
 
@@ -151,6 +259,7 @@ impl Journal {
         if truncate_at.is_some() {
             file.set_len(valid_bytes as u64)?;
             file.sync_all()?;
+            bytes.truncate(valid_bytes);
         }
         file.seek(std::io::SeekFrom::End(0))?;
         Ok((
@@ -160,37 +269,45 @@ impl Journal {
                 bytes: valid_bytes,
                 max_bytes,
             },
-            events,
+            History {
+                frames: bytes,
+                starts,
+                first,
+            },
             node_id,
         ))
     }
 
-    fn encoded_frame(event: &pb::EventEnvelope) -> Result<(Vec<u8>, [u8; FRAME_HEADER]), BoxError> {
-        let payload = event.encode_to_vec();
-        if payload.len() > MAX_EVENT_BYTES {
+    fn encoded_frame(event: &pb::EventEnvelope) -> Result<Vec<u8>, BoxError> {
+        let len = event.encoded_len();
+        if len > MAX_EVENT_BYTES {
             return Err("control event exceeds the 1 MiB frame limit".into());
         }
-        let mut header = [0u8; FRAME_HEADER];
-        header[..4].copy_from_slice(&FRAME_MAGIC);
-        header[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-        header[8..12].copy_from_slice(&crc32c::crc32c(&payload).to_le_bytes());
-        Ok((payload, header))
+        let mut frame = Vec::with_capacity(FRAME_HEADER + len);
+        frame.extend_from_slice(&FRAME_MAGIC);
+        frame.extend_from_slice(&(len as u32).to_le_bytes());
+        frame.extend_from_slice(&[0; 4]);
+        event.encode(&mut frame)?;
+        let crc = crc32c::crc32c(&frame[FRAME_HEADER..]);
+        frame[8..12].copy_from_slice(&crc.to_le_bytes());
+        Ok(frame)
     }
 
-    fn append(&mut self, event: &pb::EventEnvelope) -> Result<(), BoxError> {
-        let (payload, header) = Self::encoded_frame(event)?;
-        self.file.write_all(&header)?;
-        self.file.write_all(&payload)?;
+    /// Append and sync one event, returning its frame for the `History`.
+    fn append(&mut self, event: &pb::EventEnvelope) -> Result<Vec<u8>, BoxError> {
+        let frame = Self::encoded_frame(event)?;
+        self.file.write_all(&frame)?;
         self.file.sync_data()?;
-        self.bytes += FRAME_HEADER + payload.len();
-        Ok(())
+        self.bytes += frame.len();
+        Ok(frame)
     }
 
     fn should_compact(&self, event: &pb::EventEnvelope) -> bool {
         self.bytes > 0 && self.bytes + FRAME_HEADER + event.encoded_len() > self.max_bytes
     }
 
-    fn replace_with(&mut self, event: &pb::EventEnvelope) -> Result<(), BoxError> {
+    /// Replace the journal with one event, returning its frame.
+    fn replace_with(&mut self, event: &pb::EventEnvelope) -> Result<Vec<u8>, BoxError> {
         let suffix = fresh_id()
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -206,15 +323,14 @@ impl Journal {
             use std::os::unix::fs::PermissionsExt as _;
             next.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
-        let (payload, header) = Self::encoded_frame(event)?;
-        next.write_all(&header)?;
-        next.write_all(&payload)?;
+        let frame = Self::encoded_frame(event)?;
+        next.write_all(&frame)?;
         next.sync_all()?;
         std::fs::rename(&next_path, self.dir.join("events.yev"))?;
         File::open(&self.dir)?.sync_all()?;
         self.file = next;
-        self.bytes = FRAME_HEADER + payload.len();
-        Ok(())
+        self.bytes = frame.len();
+        Ok(frame)
     }
 }
 
@@ -261,7 +377,7 @@ fn now() -> prost_types::Timestamp {
 
 struct HubInner {
     journal: Journal,
-    events: Vec<pb::EventEnvelope>,
+    history: History,
     snapshot: pb::StateSnapshot,
     database: Option<pb::DatabaseIdentity>,
     node_id: Vec<u8>,
@@ -318,16 +434,16 @@ impl EventHub {
         dir: impl AsRef<Path>,
         max_journal_bytes: usize,
     ) -> Result<Arc<EventHub>, BoxError> {
-        let (journal, events, node_id) = Journal::open(dir.as_ref(), max_journal_bytes)?;
-        let process_instance_id = fresh_id();
         let mut snapshot = pb::StateSnapshot {
             storage_available: true,
             ..Default::default()
         };
         let mut database = None;
-        for event in &events {
-            reduce(&mut snapshot, &mut database, event);
-        }
+        let (journal, history, node_id) =
+            Journal::open(dir.as_ref(), max_journal_bytes, |event| {
+                reduce(&mut snapshot, &mut database, event)
+            })?;
+        let process_instance_id = fresh_id();
         let previous = snapshot
             .process_running
             .then(|| snapshot.process_instance_id.clone());
@@ -336,7 +452,7 @@ impl EventHub {
         let hub = Arc::new(EventHub {
             inner: Mutex::new(HubInner {
                 journal,
-                events,
+                history,
                 snapshot,
                 database,
                 node_id,
@@ -457,7 +573,7 @@ impl EventHub {
             payload,
         };
         let mut inner = self.inner.lock().unwrap();
-        let sequence = inner.events.last().map_or(1, |event| event.sequence + 1);
+        let sequence = inner.history.next_sequence();
         let mut event = draft.envelope(&inner, sequence);
         let mut broadcast_events = Vec::with_capacity(2);
 
@@ -477,27 +593,27 @@ impl EventHub {
                 ),
             }
             .envelope(&inner, sequence);
-            inner.journal.replace_with(&checkpoint)?;
+            let frame = inner.journal.replace_with(&checkpoint)?;
             {
                 let HubInner {
                     snapshot, database, ..
                 } = &mut *inner;
                 reduce(snapshot, database, &checkpoint);
             }
-            inner.events.clear();
-            inner.events.push(checkpoint.clone());
+            inner.history.clear();
+            inner.history.push(sequence, &frame);
             broadcast_events.push(checkpoint);
             event = draft.envelope(&inner, sequence + 1);
         }
 
-        inner.journal.append(&event)?;
+        let frame = inner.journal.append(&event)?;
         {
             let HubInner {
                 snapshot, database, ..
             } = &mut *inner;
             reduce(snapshot, database, &event);
         }
-        inner.events.push(event.clone());
+        inner.history.push(event.sequence, &frame);
         drop(inner);
         broadcast_events.push(event.clone());
         for published in broadcast_events {
@@ -510,25 +626,17 @@ impl EventHub {
         &self,
         after_sequence: u64,
     ) -> (
-        Vec<pb::EventEnvelope>,
+        Replay,
         u64,
         u64,
         broadcast::Receiver<pb::EventEnvelope>,
         pb::StateSnapshot,
     ) {
         let inner = self.inner.lock().unwrap();
-        let oldest = inner.events.first().map_or(1, |e| e.sequence);
-        let head = inner.events.last().map_or(0, |e| e.sequence);
-        let replay = inner
-            .events
-            .iter()
-            .filter(|event| event.sequence > after_sequence)
-            .cloned()
-            .collect();
         (
-            replay,
-            oldest,
-            head,
+            inner.history.replay(after_sequence),
+            inner.history.oldest(),
+            inner.history.head(),
             self.live.subscribe(),
             inner.snapshot.clone(),
         )
@@ -930,7 +1038,18 @@ impl pb::control_plane_server::ControlPlane for ControlService {
             {
                 return;
             }
-            for event in replay {
+            for event in replay.events() {
+                let event = match event {
+                    Ok(event) => event,
+                    Err(error) => {
+                        let _ = tx
+                            .send(Err(Status::internal(format!(
+                                "cannot decode a held control event: {error}"
+                            ))))
+                            .await;
+                        return;
+                    }
+                };
                 if tx
                     .send(Ok(pb::SubscribeItem {
                         item: Some(pb::subscribe_item::Item::Event(Box::new(event))),
@@ -1970,7 +2089,8 @@ mod tests {
         assert_eq!(snapshot.term, 4);
         assert!(snapshot.process_running);
         assert_eq!(snapshot.through_sequence, valid_head + 1);
-        let (events, oldest, head, _, _) = recovered.subscription(0);
+        let (replay, oldest, head, _, _) = recovered.subscription(0);
+        let events = replay.decoded();
         assert_eq!(oldest, 1);
         assert_eq!(head, valid_head + 1);
         assert!(events
@@ -2000,7 +2120,8 @@ mod tests {
         drop(first);
 
         let recovered = EventHub::open(dir.path()).unwrap();
-        let (events, _, _, _, _) = recovered.subscription(0);
+        let (replay, _, _, _, _) = recovered.subscription(0);
+        let events = replay.decoded();
         assert!(events.iter().any(|event| matches!(
             event.payload.as_ref(),
             Some(pb::event_envelope::Payload::ProcessLifecycle(process))
@@ -2037,7 +2158,8 @@ mod tests {
         db.begin_shutdown(yesno_core::events::ShutdownReason::Requested);
         drop(db);
 
-        let (events, _, _, _, _) = hub.subscription(0);
+        let (replay, _, _, _, _) = hub.subscription(0);
+        let events = replay.decoded();
         assert!(events.iter().any(|event| matches!(
             event.payload.as_ref(),
             Some(pb::event_envelope::Payload::DatabaseLifecycle(database))
@@ -2095,7 +2217,8 @@ mod tests {
             }
             other => panic!("received {other:?}"),
         }
-        let (events, _, _, _, _) = hub.subscription(response.accepted_sequence - 1);
+        let (replay, _, _, _, _) = hub.subscription(response.accepted_sequence - 1);
+        let events = replay.decoded();
         assert!(matches!(
             events.first().and_then(|event| event.payload.as_ref()),
             Some(pb::event_envelope::Payload::RoleTransition(role))
@@ -2896,11 +3019,89 @@ mod tests {
 
         let reopened = EventHub::open_bounded(dir.path(), 768).unwrap();
         assert_eq!(reopened.snapshot().role, pb::Role::Leader as i32);
-        let (events, reopened_oldest, _, _, _) = reopened.subscription(0);
+        let (replay, reopened_oldest, _, _, _) = reopened.subscription(0);
+        let events = replay.decoded();
         assert!(reopened_oldest > 1);
         assert!(matches!(
             events.first().and_then(|event| event.payload.as_ref()),
             Some(pb::event_envelope::Payload::ProjectionCheckpoint(_))
         ));
+    }
+
+    /// The hub holds the journal's frames, not decoded events, so what it
+    /// holds is the file: through appends, a compaction, and a reopen that
+    /// trims a torn tail. Decoded, it held 3.5 times the file.
+    #[test]
+    fn the_hub_holds_the_journal_file_and_replays_from_any_sequence() {
+        fn held_is_the_file(hub: &EventHub, dir: &Path) {
+            let inner = hub.inner.lock().unwrap();
+            let file = std::fs::read(dir.join("events.yev")).unwrap();
+            assert_eq!(inner.history.frames, file);
+            assert_eq!(inner.journal.bytes, file.len());
+        }
+        fn publish(hub: &EventHub, n: u64) {
+            hub.publish_server(
+                pb::Severity::Info,
+                Vec::new(),
+                Vec::new(),
+                pb::event_envelope::Payload::ControlPlane(pb::ControlPlaneEvent {
+                    operation: pb::control_plane_event::Operation::JournalRecovered as i32,
+                    phase: pb::EventPhase::Observed as i32,
+                    value: n,
+                    detail: "x".repeat(100),
+                }),
+            )
+            .unwrap();
+        }
+        fn replays_after(hub: &EventHub, after: u64) {
+            let (replay, oldest, head, _, _) = hub.subscription(after);
+            let events = replay.decoded();
+            let from = after.max(oldest - 1) + 1;
+            assert_eq!(
+                events.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+                (from..=head).collect::<Vec<_>>(),
+                "replay after {after}"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub = EventHub::open_bounded(dir.path(), 2048).unwrap();
+        held_is_the_file(&hub, dir.path());
+        for n in 0..5 {
+            publish(&hub, n);
+        }
+        held_is_the_file(&hub, dir.path());
+        let head = hub.snapshot().through_sequence;
+        for after in 0..=head + 1 {
+            replays_after(&hub, after);
+        }
+
+        for n in 5..40 {
+            publish(&hub, n);
+        }
+        let (_, oldest, head, _, _) = hub.subscription(0);
+        assert!(oldest > 1, "the journal should have compacted");
+        held_is_the_file(&hub, dir.path());
+        for after in 0..=head + 1 {
+            replays_after(&hub, after);
+        }
+        drop(hub);
+
+        let mut journal = OpenOptions::new()
+            .append(true)
+            .open(dir.path().join("events.yev"))
+            .unwrap();
+        journal.write_all(b"YEV1\x10").unwrap();
+        drop(journal);
+        let reopened = EventHub::open_bounded(dir.path(), 2048).unwrap();
+        held_is_the_file(&reopened, dir.path());
+        let (_, reopened_oldest, reopened_head, _, _) = reopened.subscription(0);
+        // Reopening appends an interruption and a start, which may compact
+        // again at this threshold.
+        assert!(reopened_oldest >= oldest);
+        assert!(reopened_head > head);
+        for after in 0..=reopened_head + 1 {
+            replays_after(&reopened, after);
+        }
     }
 }

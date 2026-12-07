@@ -8570,3 +8570,50 @@ reads all of it into memory at start and keeps it until the file would pass
 cycle ), so the attribution is plausible and not proven; filed as
 `control-journal-is-held-in-memory`. The operator guide now says to budget
 memory for the journal, stating only what the code shows.
+
+## 2026-12-07: the control journal is held encoded, not decoded
+
+**Measured before changing anything.** A scratch crate
+( `.agents-workspace/tmp/journal-mem/` ) ran the real `EventHub` for 50
+cycles ( open, a checkpoint started and completed through the core sink,
+drop, so each reopen also records an interruption ), took those 199 frames
+( 139 bytes each on disk ) and repeated them with renumbered sequences to just
+under 64 MiB, then counted live heap across `EventHub::open` with a counting
+global allocator. 476 462 events held 222 MiB, 3.47 times the file, with a
+286 MiB peak during open ( `read_to_end` into a growing `Vec`, and the decoded
+`Vec<EventEnvelope>` beside it ). A 4 MiB journal held 14 MiB, the same ratio,
+so the cost is per event: about 490 bytes of decoded envelope against 139
+encoded. That accounts for most of the guest soak's creep ( about 0.7 of
+1.2 MiB ), and at the compaction threshold it was a quarter of a GiB.
+
+**The change.** `HubInner` holds a `History`: the journal's frames byte for
+byte, an offset per event, and the first sequence. `Journal::open` reads the
+file into a buffer reserved at the threshold ( so appends never reallocate,
+and the pages past the file are address space only ), validates and reduces
+each event through a callback, and keeps the buffer. `append` and
+`replace_with` return the frame they wrote, which the hub pushes.
+`subscription` copies the frames after the cursor under the lock and the
+subscriber task decodes one at a time as it sends. Before, it cloned every
+decoded event under the lock, so a subscriber resuming from 0 held the hub's
+mutex, and with it every publish and therefore every core checkpoint event,
+for the time it took to clone 222 MiB of structs.
+
+**After.** 68 MiB held at the threshold ( 1.06 times the file; the excess is
+the offsets ), and the open's peak is the same 68 MiB. Resident memory, which
+is what the reservation could have distorted: +67.8 MiB at the threshold and
++4.4 MiB for a 4 MiB file under glibc ( +232.5 and +14.6 before ), +68.0 and
++8.0 under mimalloc. The guest soak, rerun for 120 cycles on a daemon built
+from the change: resident memory after cycle 16 grew 196 KiB by cycle 106
+while the journal grew 153 KiB; the same window before grew 500 KiB.
+
+**Kept the whole history.** A subscriber's resume point can be any sequence
+the journal still holds, and the protocol already answers anything older
+with `ResyncRequired` and the projection, so a shorter in-memory tail would
+have been a retention change disguised as a memory fix. Bounded by the file,
+the history no longer needs one. The threshold stays a constant.
+
+**Test.** `the_hub_holds_the_journal_file_and_replays_from_any_sequence`
+asserts the held bytes equal `events.yev` after appends, after a compaction,
+and after a reopen that trims a torn tail, and that a replay after every
+sequence from 0 to past the head yields exactly the contiguous sequences
+after it.
