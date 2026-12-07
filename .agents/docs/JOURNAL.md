@@ -8695,3 +8695,49 @@ acknowledgement, where `yesnod` refuses to start with "both manifest slots
 are unreadable". That is the daemon declining a database whose creation never
 reached the disk, rather than serving it empty, and it fails the test as it
 should.
+
+## 2026-12-07: two `yesnod` processes in one guest, and a standby that could not come back
+
+`production-soak-test` asked for replication and failover between separate
+processes. The guest now runs a second daemon, `yesnod-1.service`, with its
+own configuration, ports ( Flight 50061, control 50062, both forwarded to the
+host ), control socket, control journal and data directory on the root
+filesystem. `e2e/filesystems/replication.py` makes it a read-serving standby
+of node 0 and cycles: writes and removes on the leader, a checkpoint, both
+nodes compared with the oracle ( the standby awaited ), then a power cut, a
+failover ( stop the leader as the fence, SIGUSR1 the standby, require a
+higher term, wipe the old leader and bootstrap it as the new standby ), or a
+kill of either node. 60 cycles: 16 failovers, 16 kills, 12 power cuts, no
+oracle difference, 172 s; the default size runs in the gate in ~17 s.
+
+**The bug it found on its first run.** The standby re-bootstrapped three
+seconds after catching up ( see below ), and then retried "database ... is
+already open by another process" for as long as it ran, answering every read
+with "rebuilding". The holder was the standby itself: `GuardedFlight` caches
+one `YesnoFlightService` per database so leases and write transactions
+survive between calls, and the cached pair holds an `Arc<Db>`. The follower
+empties the slot to rebuild, but the cache is only replaced when a request
+finds a database in the slot, which needs the reopen, which needs the lock the
+cache holds. So any read-serving standby that had answered one read and then
+had to re-bootstrap stopped serving until restarted. The in-process soak never
+saw it because it asserts zero re-bootstraps and never got one.
+
+**The fix.** `FollowerStatus` carries `CloseHooks`; `GuardedFlight::new`
+registers one ( holding the cache weakly ) that empties the cache, and
+`close_for_rebuild` runs the hooks right after taking the database out of the
+slot, so no request can rebuild the cache in between. Pinned by
+`guard::rebuild_tests::a_rebuild_reopens_a_database_a_read_had_cached`, which
+fails with `AlreadyOpen` when the hook call is removed. After the fix the
+scenario passes, re-bootstraps included.
+
+**Why the standby re-bootstrapped at all.** The leader's retention floor is
+consumed by each checkpoint, by design, so a checkpoint between two of a live
+standby's acks cuts the log it still wants ( cursor 2096 against a retained
+log starting at 3168 ). Filed as `a-checkpoint-between-two-acks-cuts-a-connected-standby`
+for the maintainer; it is correct, and costs a full shard copy each time.
+
+**Harness notes.** A follower's role is in its control journal from earlier
+processes too, so a follower is ready when its role says so *and* it answers a
+read. After a power cut every node is started before any is waited for,
+leaders first, because node 0 may be the follower by then. `yesno get` prints
+its header on stderr, which `fs_await` keeps out of the ordinals.

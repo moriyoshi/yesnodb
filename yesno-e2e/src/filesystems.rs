@@ -59,6 +59,14 @@ pub const OWNS: &[&str] = &[
     "fs_power_cut",
     "fs_snapshot_wait",
     "fs_mount_isolation",
+    "fs_node_configure",
+    "fs_node_start",
+    "fs_node_stop",
+    "fs_node_kill",
+    "fs_node_wipe",
+    "fs_node_promote",
+    "fs_node_state",
+    "fs_await",
     "fs_logwrites_mark",
     "fs_logwrites_stop",
     "fs_logwrites_replay",
@@ -228,10 +236,141 @@ impl Backend {
     }
 }
 
+/// Guest-side Flight and control ports of each node a guest can run: node 0
+/// is the `yesnod.service` every scenario starts, node 1 a second daemon in
+/// the same guest for replication between processes.
+const NODE_GUEST_PORTS: [(u16, u16); 2] = [(50051, 50052), (50061, 50062)];
+
+/// The host ports QEMU forwards to each node's Flight and control ports.
+#[derive(Clone, Copy, Debug)]
+struct HostPorts {
+    flight: [u16; 2],
+    control: [u16; 2],
+}
+
+impl HostPorts {
+    fn allocate() -> Result<Self, String> {
+        let mut ports = Vec::with_capacity(4);
+        while ports.len() < 4 {
+            let port = free_port()?;
+            if !ports.contains(&port) {
+                ports.push(port);
+            }
+        }
+        Ok(Self {
+            flight: [ports[0], ports[1]],
+            control: [ports[2], ports[3]],
+        })
+    }
+
+    fn forwarding(&self) -> String {
+        let mut rules = String::from("user,id=net0");
+        for node in 0..2 {
+            let (flight, control) = NODE_GUEST_PORTS[node];
+            rules.push_str(&format!(
+                ",hostfwd=tcp:127.0.0.1:{}-:{flight},hostfwd=tcp:127.0.0.1:{}-:{control}",
+                self.flight[node], self.control[node]
+            ));
+        }
+        rules
+    }
+}
+
+/// What a node was last configured as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NodeRole {
+    Leader,
+    /// Following the node with this index.
+    Follower(usize),
+}
+
+/// Where a node keeps its unit, configuration, socket and control journal.
+struct NodeLayout {
+    unit: &'static str,
+    config: &'static str,
+    socket: &'static str,
+    journal: &'static str,
+}
+
+const NODE_LAYOUT: [NodeLayout; 2] = [
+    NodeLayout {
+        unit: "yesnod.service",
+        config: "/etc/yesno/yesnod.toml",
+        socket: "/run/yesno/control.sock",
+        journal: CONTROL_JOURNAL_DIR,
+    },
+    NodeLayout {
+        unit: "yesnod-1.service",
+        config: "/etc/yesno/yesnod-1.toml",
+        socket: "/run/yesno/control-1.sock",
+        journal: "/var/lib/yesno-control-1",
+    },
+];
+
+/// Node 1's data directory. It is on the guest's root filesystem, ext4 on a
+/// virtio disk, which a power cut takes down with everything else.
+const NODE1_DATA_DIR: &str = "/var/lib/yesno-node1";
+
+fn node_data_dir(backend: Backend, node: usize) -> &'static str {
+    if node == 0 {
+        backend.data_dir()
+    } else {
+        NODE1_DATA_DIR
+    }
+}
+
+fn replace_once(config: &mut String, from: &str, to: &str) -> Result<(), String> {
+    if config.matches(from).count() != 1 {
+        return Err(format!("the server configuration has no single `{from}`"));
+    }
+    *config = config.replacen(from, to, 1);
+    Ok(())
+}
+
+/// Node `node`'s configuration as `role`. Node 0 as leader is what
+/// `fs_prepare` writes, with the backend's snapshot provider; every other
+/// combination has none, since a follower takes no snapshots and node 1 has
+/// no filesystem of its own to snapshot.
+fn node_config(backend: Backend, node: usize, role: NodeRole) -> Result<String, String> {
+    let layout = &NODE_LAYOUT[node];
+    let mut config = if node == 0 && role == NodeRole::Leader {
+        server_config(backend, 0)?
+    } else {
+        make_server_config(
+            node_data_dir(backend, node),
+            layout.journal,
+            "backend = \"disabled\"",
+        )
+    };
+    let (flight, control) = NODE_GUEST_PORTS[node];
+    replace_once(
+        &mut config,
+        "listen = \"0.0.0.0:50051\"",
+        &format!("listen = \"0.0.0.0:{flight}\""),
+    )?;
+    replace_once(
+        &mut config,
+        "listen = \"0.0.0.0:50052\"",
+        &format!("listen = \"0.0.0.0:{control}\""),
+    )?;
+    replace_once(
+        &mut config,
+        "unix_socket = \"/run/yesno/control.sock\"",
+        &format!("unix_socket = \"{}\"", layout.socket),
+    )?;
+    if let NodeRole::Follower(leader) = role {
+        replace_once(&mut config, "role = \"leader\"", "role = \"follower\"")?;
+        config.push_str(&format!(
+            "\n[follower]\nleader = \"http://127.0.0.1:{}\"\npoll_interval_secs = 1\nmax_backoff_secs = 2\nserve_reads = true\n",
+            NODE_GUEST_PORTS[leader].1
+        ));
+    }
+    Ok(config)
+}
+
 struct Vm {
     child: Child,
-    flight_port: u16,
-    control_port: u16,
+    ports: HostPorts,
     console: GuestConsole,
     log: PathBuf,
     qemu_log: PathBuf,
@@ -542,6 +681,8 @@ pub struct FilesystemState {
     write_log: Option<WriteLog>,
     /// Device states built so far, which names each one's files.
     replays: u32,
+    /// What each node was last configured as; `None` for a node never set up.
+    nodes: [Option<NodeRole>; 2],
 }
 
 /// A host-side writer that inserts one ordinal per commit over the guest's
@@ -1401,8 +1542,6 @@ impl FilesystemState {
                 .map_err(|error| format!("cannot start qemu-img: {error}"))?,
         )?;
 
-        let flight_port = free_port()?;
-        let control_port = free_port()?;
         self.boot(
             root,
             backend,
@@ -1411,9 +1550,9 @@ impl FilesystemState {
                 data: &data,
                 log: log_disk.as_deref(),
             },
-            flight_port,
-            control_port,
+            HostPorts::allocate()?,
         )?;
+        self.nodes = [Some(NodeRole::Leader), None];
         let setup: String = match backend {
             Backend::Zfs => {
                 "modprobe zfs && zpool create -f -m /var/lib/yesno yesno-e2e /dev/disk/by-id/virtio-data && zfs set snapdir=visible yesno-e2e && zfs create -o mountpoint=/var/lib/yesno-restore yesno-e2e/restore".to_owned()
@@ -1500,8 +1639,7 @@ impl FilesystemState {
         root: &Path,
         backend: Backend,
         disks: GuestDisks<'_>,
-        flight_port: u16,
-        control_port: u16,
+        ports: HostPorts,
     ) -> Result<(), String> {
         let GuestDisks {
             root: overlay,
@@ -1525,9 +1663,7 @@ impl FilesystemState {
         let process_err = process_log
             .try_clone()
             .map_err(|error| format!("cannot clone QEMU process log: {error}"))?;
-        let forwarding = format!(
-            "user,id=net0,hostfwd=tcp:127.0.0.1:{flight_port}-:50051,hostfwd=tcp:127.0.0.1:{control_port}-:50052"
-        );
+        let forwarding = ports.forwarding();
         let chardev = format!(
             "socket,id=console,path={},server=on,wait=on",
             serial_socket.display()
@@ -1587,8 +1723,7 @@ impl FilesystemState {
         };
         self.vm = Some(Vm {
             child,
-            flight_port,
-            control_port,
+            ports,
             console,
             log,
             qemu_log,
@@ -1607,47 +1742,75 @@ impl FilesystemState {
     }
 
     fn endpoint(&self) -> Result<String, String> {
-        Ok(format!("http://127.0.0.1:{}", self.vm()?.control_port))
+        self.node_endpoint(0)
     }
 
     fn wait_server(&mut self, timeout: Duration) -> Result<(), String> {
-        let endpoint = self.endpoint()?;
+        self.wait_node(0, timeout)
+    }
+
+    fn node_endpoint(&self, node: usize) -> Result<String, String> {
+        Ok(format!(
+            "http://127.0.0.1:{}",
+            self.vm()?.ports.control[node]
+        ))
+    }
+
+    /// The node's control-plane projection: role, term, and whether its
+    /// database is open.
+    fn node_snapshot(&mut self, node: usize) -> Result<pb::StateSnapshot, String> {
+        let endpoint = self.node_endpoint(node)?;
+        self.runtime()?
+            .block_on(async {
+                let channel = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    Channel::from_shared(endpoint)?.connect(),
+                )
+                .await
+                .map_err(|_| "connection attempt timed out")??;
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                    ControlPlaneClient::new(channel)
+                        .get_snapshot(pb::GetSnapshotRequest {})
+                        .await?
+                        .into_inner(),
+                )
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    /// Wait until node `node` serves what its role promises: a leader its
+    /// open database, a follower reads. A follower's role is in its control
+    /// journal from an earlier process too, so reads are what show this
+    /// process is following.
+    fn wait_node(&mut self, node: usize, timeout: Duration) -> Result<(), String> {
+        let role = self.nodes[node].unwrap_or(NodeRole::Leader);
+        let unit = NODE_LAYOUT[node].unit;
         let deadline = Instant::now() + timeout;
         loop {
-            let (ready, last_error) = self
-                .runtime()?
-                .block_on(async {
-                    let channel = match tokio::time::timeout(
-                        Duration::from_secs(2),
-                        Channel::from_shared(endpoint.clone())?.connect(),
-                    )
-                    .await
-                    {
-                        Ok(Ok(channel)) => channel,
-                        Ok(Err(error)) => return Ok((false, error.to_string())),
-                        Err(_) => return Ok((false, "connection attempt timed out".to_owned())),
-                    };
-                    match ControlPlaneClient::new(channel)
-                        .get_snapshot(pb::GetSnapshotRequest {})
-                        .await
-                    {
-                        Ok(response) => Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
-                            response.into_inner().database_open,
-                            "database is not open".to_owned(),
-                        )),
-                        Err(error) => Ok((false, error.to_string())),
+            let last_error = match self.node_snapshot(node) {
+                Ok(snapshot) => match role {
+                    NodeRole::Leader if snapshot.database_open => return Ok(()),
+                    NodeRole::Leader => "database is not open".to_owned(),
+                    NodeRole::Follower(_) if snapshot.role == pb::Role::Follower as i32 => {
+                        let probe = format!(
+                            "yesno --endpoint http://127.0.0.1:{} count 0 >/dev/null 2>&1 && echo serving || echo not",
+                            NODE_GUEST_PORTS[node].0
+                        );
+                        if self.vm_mut()?.command(&probe)?.trim() == "serving" {
+                            return Ok(());
+                        }
+                        "the follower does not serve reads yet".to_owned()
                     }
-                })
-                .map_err(|error| error.to_string())?;
-            if ready {
-                return Ok(());
-            }
+                    NodeRole::Follower(_) => format!("role is {:?}", snapshot.role()),
+                },
+                Err(error) => error,
+            };
             if Instant::now() >= deadline {
-                let _ = self.vm_mut()?.command(
-                    "cat /sys/class/net/eth0/operstate || true; cat /proc/net/fib_trie || true; cat /proc/net/tcp /proc/net/tcp6 || true; systemctl status yesnod.service --no-pager -l || true; journalctl -u yesnod.service --no-pager -n 80 || true",
-                );
+                let _ = self.vm_mut()?.command(&format!(
+                    "cat /sys/class/net/eth0/operstate || true; cat /proc/net/fib_trie || true; cat /proc/net/tcp /proc/net/tcp6 || true; systemctl status {unit} --no-pager -l || true; journalctl -u {unit} --no-pager -n 80 || true"
+                ));
                 return Err(format!(
-                    "yesnod did not become ready in the guest; last RPC error: {last_error}\n{}",
+                    "node {node} ( {unit} ) did not become ready in the guest; last error: {last_error}\n{}",
                     self.vm()?.diagnostics()
                 ));
             }
@@ -1655,8 +1818,189 @@ impl FilesystemState {
         }
     }
 
-    fn checkpoint(&mut self) -> Result<u64, String> {
-        let endpoint = self.endpoint()?;
+    fn node_index(node: usize) -> Result<usize, String> {
+        if node < NODE_LAYOUT.len() {
+            Ok(node)
+        } else {
+            Err(format!("node {node} does not exist; nodes are 0 and 1"))
+        }
+    }
+
+    /// Write node `node`'s configuration as `role`, creating node 1's unit
+    /// the first time. Does not start or restart it.
+    fn configure_node(&mut self, node: usize, role: NodeRole) -> Result<(), String> {
+        let node = Self::node_index(node)?;
+        if let NodeRole::Follower(leader) = role {
+            if leader == node || Self::node_index(leader).is_err() {
+                return Err(format!("node {node} cannot follow node {leader}"));
+            }
+        }
+        let backend = self.vm()?.backend;
+        if matches!(backend, Backend::LogWrites(_)) {
+            return Err("a logwrites guest runs one node".into());
+        }
+        let config = shell_quote(&node_config(backend, node, role)?);
+        if node == 1 && self.nodes[1].is_none() {
+            self.vm_mut()?.command(&format!(
+                "sed 's#/etc/yesno/yesnod.toml#/etc/yesno/yesnod-1.toml#' /etc/systemd/system/yesnod.service > /etc/systemd/system/yesnod-1.service && rm -rf /etc/systemd/system/yesnod-1.service.d && cp -r /etc/systemd/system/yesnod.service.d /etc/systemd/system/yesnod-1.service.d && install -d -m 0755 -o {DAEMON_USER} -g {DAEMON_USER} {NODE1_DATA_DIR} {} && systemctl daemon-reload",
+                NODE_LAYOUT[1].journal
+            ))?;
+        }
+        // Durable before the daemon reads it, as in `fs_prepare`.
+        self.vm_mut()?.command(&format!(
+            "printf %s {config} > {} && sync",
+            NODE_LAYOUT[node].config
+        ))?;
+        self.nodes[node] = Some(role);
+        Ok(())
+    }
+
+    fn configured(&self, node: usize) -> Result<(usize, NodeRole), String> {
+        let node = Self::node_index(node)?;
+        let role = self.nodes[node]
+            .ok_or_else(|| format!("node {node} is not configured; fs_node_configure() it"))?;
+        Ok((node, role))
+    }
+
+    fn start_node(&mut self, node: usize) -> Result<(), String> {
+        let node = self.launch_node(node)?;
+        self.wait_node(node, SERVER_WAIT)
+    }
+
+    /// Start node `node`'s unit without waiting for it.
+    fn launch_node(&mut self, node: usize) -> Result<usize, String> {
+        let (node, _) = self.configured(node)?;
+        let unit = NODE_LAYOUT[node].unit;
+        self.vm_mut()?.command(&format!(
+            "install -d -m 0755 -o {DAEMON_USER} -g {DAEMON_USER} /run/yesno && (systemctl reset-failed {unit} >/dev/null 2>&1 || true) && systemctl start {unit}"
+        ))?;
+        Ok(node)
+    }
+
+    fn stop_node(&mut self, node: usize) -> Result<(), String> {
+        let (node, _) = self.configured(node)?;
+        let unit = NODE_LAYOUT[node].unit;
+        self.vm_mut()?.command(&format!("systemctl stop {unit}"))?;
+        if node == 0 {
+            self.lease = None;
+        }
+        Ok(())
+    }
+
+    fn kill_node(&mut self, node: usize) -> Result<(), String> {
+        let (node, _) = self.configured(node)?;
+        let unit = NODE_LAYOUT[node].unit;
+        self.vm_mut()?.command(&format!(
+            "systemctl kill --kill-who=main --signal=KILL {unit} && until systemctl is-failed --quiet {unit}; do sleep 0.1; done"
+        ))?;
+        if node == 0 {
+            self.lease = None;
+        }
+        Ok(())
+    }
+
+    /// Empty a stopped node's data directory, so it can bootstrap again as
+    /// a new standby: the operator guide's way to rejoin an old leader.
+    fn wipe_node(&mut self, node: usize) -> Result<(), String> {
+        let (node, _) = self.configured(node)?;
+        let unit = NODE_LAYOUT[node].unit;
+        let backend = self.vm()?.backend;
+        let dir = node_data_dir(backend, node);
+        let output = self.vm_mut()?.command(&format!(
+            "if systemctl is-active --quiet {unit}; then echo running; else find {dir} -mindepth 1 -maxdepth 1 ! -name lost+found -exec rm -rf {{}} + && echo wiped; fi"
+        ))?;
+        match output.trim() {
+            "wiped" => Ok(()),
+            "running" => Err(format!("node {node} is running; stop it before wiping")),
+            other => Err(format!("wiping node {node} printed {other:?}")),
+        }
+    }
+
+    /// Promote a follower the way the operator guide does, with SIGUSR1,
+    /// wait until it serves as leader under a higher term, and rewrite its
+    /// configuration as leader so a restart keeps the role.
+    fn promote_node(&mut self, node: usize) -> Result<u32, String> {
+        let (node, role) = self.configured(node)?;
+        if role == NodeRole::Leader {
+            return Err(format!("node {node} is already the leader"));
+        }
+        let unit = NODE_LAYOUT[node].unit;
+        let before = self.node_snapshot(node)?.term;
+        self.vm_mut()?.command(&format!(
+            "systemctl kill --kill-who=main --signal=USR1 {unit}"
+        ))?;
+        let deadline = Instant::now() + SERVER_WAIT;
+        loop {
+            match self.node_snapshot(node) {
+                Ok(snapshot)
+                    if snapshot.role == pb::Role::Leader as i32
+                        && snapshot.database_open
+                        && snapshot.term > before =>
+                {
+                    self.configure_node(node, NodeRole::Leader)?;
+                    return Ok(snapshot.term);
+                }
+                result => {
+                    if Instant::now() >= deadline {
+                        let _ = self
+                            .vm_mut()?
+                            .command(&format!("journalctl -u {unit} --no-pager -n 60 || true"));
+                        return Err(format!(
+                            "node {node} did not become leader above term {before}; last: {result:?}\n{}",
+                            self.vm()?.diagnostics()
+                        ));
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    /// Wait until node `node` reads `want` for `key`, and return what it read
+    /// last: a follower is behind by design, so equality is awaited, and the
+    /// scenario judges what is left at the deadline.
+    fn await_get(&mut self, node: usize, key: u64, want: &[u64]) -> Result<Vec<u64>, String> {
+        let node = Self::node_index(node)?;
+        let deadline = Instant::now() + SERVER_WAIT;
+        loop {
+            // A read can fail while a standby has not yet received the key
+            // or is still bootstrapping; that is "not yet", like a short one.
+            let read = self.vm_mut()?.command(&format!(
+                "yesno --endpoint http://127.0.0.1:{} get {key} 2>/tmp/yesno-e2e-await.err || {{ cat /tmp/yesno-e2e-await.err; echo __YESNO_E2E_GET_FAILED__; }}",
+                NODE_GUEST_PORTS[node].0
+            ))?;
+            let got = if read.contains("__YESNO_E2E_GET_FAILED__") {
+                Err(read
+                    .replace("__YESNO_E2E_GET_FAILED__", "")
+                    .trim()
+                    .to_owned())
+            } else {
+                read.lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .map(|line| line.trim().parse::<u64>())
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| format!("yesno get printed something else: {error}: {read}"))
+            };
+            match got {
+                Ok(got) if got == want => return Ok(got),
+                Ok(got) if Instant::now() >= deadline => return Ok(got),
+                Err(error) if Instant::now() >= deadline => {
+                    let journal = self.vm_mut()?.command(&format!(
+                        "journalctl -u {} --no-pager | grep -v -e 'already open' -e AlreadyOpen -e 'connected leader' -e 'time.busy' | tail -n 80 || true",
+                        NODE_LAYOUT[node].unit
+                    ))?;
+                    return Err(format!(
+                        "node {node} never read key {key}: {error}\n{journal}"
+                    ));
+                }
+                _ => {}
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    fn checkpoint(&mut self, node: usize) -> Result<u64, String> {
+        let endpoint = self.node_endpoint(Self::node_index(node)?)?;
         self.runtime()?
             .block_on(async move {
                 let channel = Channel::from_shared(endpoint)?.connect().await?;
@@ -1774,8 +2118,9 @@ impl FilesystemState {
     /// From the host, like the power-loss writer, because the guest's `yesno`
     /// CLI has no remove command. A long run needs one: a live set that only
     /// grows cannot show whether space stops growing.
-    fn remove(&mut self, key: u64, ordinals: Vec<u64>) -> Result<u64, String> {
-        let endpoint = format!("http://127.0.0.1:{}", self.vm()?.flight_port);
+    fn remove(&mut self, node: usize, key: u64, ordinals: Vec<u64>) -> Result<u64, String> {
+        let node = Self::node_index(node)?;
+        let endpoint = format!("http://127.0.0.1:{}", self.vm()?.ports.flight[node]);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1832,9 +2177,11 @@ impl FilesystemState {
             .map_err(|error| format!("cannot read yesnod's VmRSS from '{output}': {error}"))
     }
 
-    fn get(&mut self, key: u64) -> Result<Vec<u64>, String> {
+    fn get_on(&mut self, node: usize, key: u64) -> Result<Vec<u64>, String> {
+        let node = Self::node_index(node)?;
         let output = self.vm_mut()?.command(&format!(
-            "yesno --endpoint http://127.0.0.1:50051 get {key} 2>/dev/null"
+            "yesno --endpoint http://127.0.0.1:{} get {key} 2>/dev/null",
+            NODE_GUEST_PORTS[node].0
         ))?;
         output
             .lines()
@@ -2171,7 +2518,7 @@ impl FilesystemState {
         if self.writer.is_some() {
             return Err("a writer is already running".into());
         }
-        let endpoint = format!("http://127.0.0.1:{}", self.vm()?.flight_port);
+        let endpoint = format!("http://127.0.0.1:{}", self.vm()?.ports.flight[0]);
         self.vm_mut()?.command("sync")?;
         let stop = Arc::new(AtomicBool::new(false));
         let acked = Arc::new(Mutex::new(Vec::new()));
@@ -2299,7 +2646,7 @@ impl FilesystemState {
             .vm
             .take()
             .ok_or("no filesystem guest; call fs_prepare() first")?;
-        let (backend, flight_port, control_port) = (vm.backend, vm.flight_port, vm.control_port);
+        let (backend, ports) = (vm.backend, vm.ports);
         let (overlay, data) = (vm.overlay.clone(), vm.data.clone());
         // `Vm`'s drop is the cut: `Child::kill` is SIGKILL, then a wait.
         drop(vm);
@@ -2312,8 +2659,7 @@ impl FilesystemState {
                 data: &data,
                 log: None,
             },
-            flight_port,
-            control_port,
+            ports,
         )?;
         let remount = match backend {
             Backend::Zfs => {
@@ -2336,7 +2682,21 @@ impl FilesystemState {
             self.vm_mut()?
                 .command("systemctl start yesno-snapshot-agent.service")?;
         }
-        self.wait_server(SERVER_WAIT)
+        if self.nodes[1].is_some() {
+            self.launch_node(1)?;
+        }
+        // Leaders first: a follower serves reads only once it reaches its
+        // leader, which may be either node after a failover.
+        for leaders in [true, false] {
+            for node in 0..NODE_LAYOUT.len() {
+                if let Some(role) = self.nodes[node] {
+                    if (role == NodeRole::Leader) == leaders {
+                        self.wait_node(node, SERVER_WAIT)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Record a named mark in the write log, after every write that had
@@ -2462,8 +2822,6 @@ impl FilesystemState {
                 .map_err(|error| format!("cannot start qemu-img: {error}"))?,
         )?;
         let fs = log.fs;
-        let flight_port = free_port()?;
-        let control_port = free_port()?;
         self.boot(
             root,
             Backend::LogWrites(fs),
@@ -2472,9 +2830,9 @@ impl FilesystemState {
                 data: &device,
                 log: None,
             },
-            flight_port,
-            control_port,
+            HostPorts::allocate()?,
         )?;
+        self.nodes = [Some(NodeRole::Leader), None];
         self.vm_mut()?.command(&format!(
             "{} && install -d -m 0755 -o {DAEMON_USER} -g {DAEMON_USER} /run/yesno && systemctl start yesnod.service",
             fs.attach()
@@ -2538,7 +2896,11 @@ impl World {
             }
             "fs_put" => {
                 a.exact(2)?;
-                a.no_kwargs()?;
+                a.kw_allowed(&["node"])?;
+                let node = a.kw_usize_min("node", 0, 0)?;
+                if node >= NODE_GUEST_PORTS.len() {
+                    return Err(value_err(format!("{verb}(): node must be 0 or 1")));
+                }
                 let key = a.u64(0)?;
                 let ordinals = a.u64_list(1)?;
                 let input = ordinals
@@ -2546,8 +2908,9 @@ impl World {
                     .map(|ordinal| format!("{key},{ordinal}\n"))
                     .collect::<String>();
                 let command = format!(
-                    "printf %s {} | yesno --endpoint http://127.0.0.1:50051 put -",
-                    shell_quote(&input)
+                    "printf %s {} | yesno --endpoint http://127.0.0.1:{} put -",
+                    shell_quote(&input),
+                    NODE_GUEST_PORTS[node].0
                 );
                 self.filesystems
                     .vm_mut()
@@ -2557,14 +2920,15 @@ impl World {
             }
             "fs_remove" => {
                 a.exact(2)?;
-                a.no_kwargs()?;
+                a.kw_allowed(&["node"])?;
+                let node = a.kw_usize_min("node", 0, 0)?;
                 let key = a.u64(0)?;
                 let ordinals = a.u64_list(1)?;
                 if ordinals.is_empty() {
                     return Err(value_err(format!("{verb}(): nothing to remove")));
                 }
                 self.filesystems
-                    .remove(key, ordinals)
+                    .remove(node, key, ordinals)
                     .map(int_obj)
                     .map_err(|error| fs_err(verb, error))
             }
@@ -2591,17 +2955,19 @@ impl World {
             }
             "fs_get" => {
                 a.exact(1)?;
-                a.no_kwargs()?;
+                a.kw_allowed(&["node"])?;
+                let node = a.kw_usize_min("node", 0, 0)?;
                 self.filesystems
-                    .get(a.u64(0)?)
+                    .get_on(node, a.u64(0)?)
                     .map(|values| MontyObject::List(values.into_iter().map(int_obj).collect()))
                     .map_err(|error| fs_err(verb, error))
             }
             "fs_checkpoint" => {
                 a.exact(0)?;
-                a.no_kwargs()?;
+                a.kw_allowed(&["node"])?;
+                let node = a.kw_usize_min("node", 0, 0)?;
                 self.filesystems
-                    .checkpoint()
+                    .checkpoint(node)
                     .map(int_obj)
                     .map_err(|error| fs_err(verb, error))
             }
@@ -2805,6 +3171,84 @@ impl World {
                     .wait_snapshot_count(expected, SNAPSHOT_WAIT)
                     .map_err(|error| fs_err(verb, error))?;
                 Ok(whole_obj(expected))
+            }
+            "fs_node_configure" => {
+                a.between(2, 3)?;
+                a.no_kwargs()?;
+                let node = a.usize_at(0)?;
+                let role = match a.str_at(1)? {
+                    "leader" => {
+                        a.exact(2)?;
+                        NodeRole::Leader
+                    }
+                    "follower" => {
+                        a.exact(3)?;
+                        NodeRole::Follower(a.usize_at(2)?)
+                    }
+                    other => {
+                        return Err(value_err(format!(
+                            "{verb}(): role must be 'leader' or 'follower', got '{other}'"
+                        )))
+                    }
+                };
+                self.filesystems
+                    .configure_node(node, role)
+                    .map_err(|error| fs_err(verb, error))?;
+                Ok(MontyObject::None)
+            }
+            "fs_node_start" | "fs_node_stop" | "fs_node_kill" | "fs_node_wipe" => {
+                a.exact(1)?;
+                a.no_kwargs()?;
+                let node = a.usize_at(0)?;
+                let fs = &mut self.filesystems;
+                match verb {
+                    "fs_node_start" => fs.start_node(node),
+                    "fs_node_stop" => fs.stop_node(node),
+                    "fs_node_kill" => fs.kill_node(node),
+                    _ => fs.wipe_node(node),
+                }
+                .map_err(|error| fs_err(verb, error))?;
+                Ok(MontyObject::None)
+            }
+            "fs_node_promote" => {
+                a.exact(1)?;
+                a.no_kwargs()?;
+                let term = self
+                    .filesystems
+                    .promote_node(a.usize_at(0)?)
+                    .map_err(|error| fs_err(verb, error))?;
+                Ok(int_obj(u64::from(term)))
+            }
+            "fs_node_state" => {
+                a.exact(1)?;
+                a.no_kwargs()?;
+                let node = FilesystemState::node_index(a.usize_at(0)?)
+                    .map_err(|error| fs_err(verb, error))?;
+                let snapshot = self
+                    .filesystems
+                    .node_snapshot(node)
+                    .map_err(|error| fs_err(verb, error))?;
+                let role = match snapshot.role() {
+                    pb::Role::Leader => "leader",
+                    pb::Role::Follower => "follower",
+                    _ => "other",
+                };
+                Ok(dict(vec![
+                    ("role", MontyObject::String(role.to_owned())),
+                    ("term", int_obj(u64::from(snapshot.term))),
+                    ("database_open", MontyObject::Bool(snapshot.database_open)),
+                ]))
+            }
+            "fs_await" => {
+                a.exact(3)?;
+                a.no_kwargs()?;
+                let node = a.usize_at(0)?;
+                let key = a.u64(1)?;
+                let want = a.u64_list(2)?;
+                self.filesystems
+                    .await_get(node, key, &want)
+                    .map(|values| MontyObject::List(values.into_iter().map(int_obj).collect()))
+                    .map_err(|error| fs_err(verb, error))
             }
             "fs_logwrites_mark" => {
                 a.exact(1)?;

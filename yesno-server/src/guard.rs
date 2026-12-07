@@ -104,10 +104,24 @@ impl GuardedFlight {
         db: DbSlot,
         follower_status: Option<Arc<crate::follower::FollowerStatus>>,
     ) -> GuardedFlight {
+        let service: ServiceCache = Arc::new(std::sync::Mutex::new(None));
+        // A standby that closes its database to rebuild must not find this
+        // cache still holding it; see `follower::CloseHooks`. Weak, so the
+        // hook outliving this guard keeps nothing alive.
+        if let Some(status) = &follower_status {
+            let cache = Arc::downgrade(&service);
+            status.close_hooks.register(Box::new(move || {
+                if let Some(cache) = cache.upgrade() {
+                    if let Ok(mut cached) = cache.lock() {
+                        *cached = None;
+                    }
+                }
+            }));
+        }
         GuardedFlight {
             db,
             follower_status,
-            service: Arc::new(std::sync::Mutex::new(None)),
+            service,
             ticket_lease: YesnoFlightService::DEFAULT_TICKET_LEASE,
             version: env!("CARGO_PKG_VERSION"),
         }
@@ -381,5 +395,36 @@ impl FlightService for GuardedFlight {
         let (svc, term) = self.current()?;
         self.require(&r, Perm::Read, term)?;
         svc.list_actions(r).await.map(|r| self.stamp(r, term))
+    }
+}
+
+#[cfg(test)]
+mod rebuild_tests {
+    use super::*;
+
+    /// A read caches a service holding the database; a rebuild must still be
+    /// able to reopen the directory. Without the close hook the reopen is
+    /// `AlreadyOpen` for as long as the guard lives.
+    #[test]
+    fn a_rebuild_reopens_a_database_a_read_had_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot = slot_of(Arc::new(Db::open(dir.path()).unwrap()));
+        let status = Arc::new(crate::follower::FollowerStatus::default());
+        let guard = GuardedFlight::new(slot.clone(), Some(status.clone()));
+        guard.current().unwrap();
+
+        crate::follower::close_for_rebuild(
+            Some(&slot),
+            &status,
+            crate::plugin::Listeners::default(),
+        );
+
+        let reopened = Db::open(dir.path());
+        assert!(
+            reopened.is_ok(),
+            "the closed database is still held: {:?}",
+            reopened.err()
+        );
+        drop(guard);
     }
 }

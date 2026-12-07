@@ -64,6 +64,49 @@ pub struct FollowerStatus {
     pub serving: AtomicBool,
     /// The message that halted it, if any.
     pub halt_reason: std::sync::Mutex<Option<String>>,
+    /// Run when the loop empties its database slot to rebuild.
+    pub close_hooks: CloseHooks,
+}
+
+/// What must let go of the database when a read-serving standby closes it
+/// to rebuild.
+///
+/// # Why emptying the slot is not enough
+///
+/// The directory lock is released when the last `Arc<Db>` goes, and the slot
+/// is not the only place one lives: `GuardedFlight` caches the service it
+/// built for a database, and the service holds the database. That cache is
+/// refreshed only when a request finds a database in the slot, which cannot
+/// happen until the reopen succeeds, and the reopen cannot succeed while the
+/// cache holds the lock. So a standby that had served one read and then had to
+/// re-bootstrap retried `AlreadyOpen` until it was restarted -- found
+/// 2026-12-07 by running two `yesnod` processes in one guest, where a
+/// checkpoint between two of the standby's acks cut the log it still wanted.
+#[derive(Default)]
+pub struct CloseHooks(std::sync::Mutex<Vec<Box<dyn Fn() + Send + Sync>>>);
+
+impl CloseHooks {
+    /// Run `hook` every time the follower closes its database to rebuild.
+    pub fn register(&self, hook: Box<dyn Fn() + Send + Sync>) {
+        if let Ok(mut hooks) = self.0.lock() {
+            hooks.push(hook);
+        }
+    }
+
+    fn run(&self) {
+        if let Ok(hooks) = self.0.lock() {
+            for hook in hooks.iter() {
+                hook();
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for CloseHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self.0.lock().map(|hooks| hooks.len()).unwrap_or(0);
+        write!(f, "CloseHooks({count})")
+    }
 }
 
 impl FollowerStatus {
@@ -537,7 +580,7 @@ async fn one_pass(
 /// review on 2026-09-29 pointed out that it leaves `open_if_needed` failing
 /// `AlreadyOpen` for as long as a peer holds on, as an unattributable error seconds
 /// later.
-fn close_for_rebuild(
+pub(crate) fn close_for_rebuild(
     slot: Option<&DbSlot>,
     st: &Arc<FollowerStatus>,
     listeners: crate::plugin::Listeners<'_>,
@@ -562,6 +605,9 @@ fn close_for_rebuild(
         return;
     };
     let taken = slot.write().map(|mut g| g.take()).unwrap_or(None);
+    // After the take, so nothing can rebuild a cache from the slot; see
+    // `CloseHooks`.
+    st.close_hooks.run();
     listeners.before_close();
     if taken.is_some() {
         tracing::warn!(
