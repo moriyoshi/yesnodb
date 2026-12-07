@@ -59,6 +59,9 @@ pub const OWNS: &[&str] = &[
     "fs_power_cut",
     "fs_snapshot_wait",
     "fs_mount_isolation",
+    "fs_logwrites_mark",
+    "fs_logwrites_stop",
+    "fs_logwrites_replay",
     "fs_cleanup",
 ];
 
@@ -84,6 +87,11 @@ enum Backend {
     Zfs,
     Btrfs,
     Lvm,
+    /// ext4 on a `dm-log-writes` device: every write, flush and FUA the data
+    /// disk receives is recorded on a second disk, so the harness can rebuild
+    /// what a device with a volatile write cache could hold after a power
+    /// loss at any point. No snapshot provider.
+    LogWrites,
 }
 
 impl Backend {
@@ -92,8 +100,9 @@ impl Backend {
             "zfs" => Ok(Self::Zfs),
             "btrfs" => Ok(Self::Btrfs),
             "lvm" => Ok(Self::Lvm),
+            "logwrites" => Ok(Self::LogWrites),
             other => Err(value_err(format!(
-                "fs_prepare(): backend must be 'zfs', 'btrfs', or 'lvm', got '{other}'"
+                "fs_prepare(): backend must be 'zfs', 'btrfs', 'lvm', or 'logwrites', got '{other}'"
             ))),
         }
     }
@@ -103,6 +112,7 @@ impl Backend {
             Self::Zfs => "zfs",
             Self::Btrfs => "btrfs",
             Self::Lvm => "lvm",
+            Self::LogWrites => "logwrites",
         }
     }
 
@@ -111,6 +121,7 @@ impl Backend {
             Self::Zfs => "/var/lib/yesno",
             Self::Btrfs => "/mnt/yesno/data",
             Self::Lvm => "/mnt/yesno/data",
+            Self::LogWrites => "/mnt/yesno/data",
         }
     }
 
@@ -119,6 +130,7 @@ impl Backend {
             Self::Zfs => "/var/lib/yesno-restore/data",
             Self::Btrfs => "/mnt/yesno/restored",
             Self::Lvm => "/mnt/yesno/restored",
+            Self::LogWrites => "/mnt/yesno/restored",
         }
     }
 
@@ -137,7 +149,9 @@ impl Backend {
             Self::Btrfs => format!(
                 "chown {DAEMON_USER}:{DAEMON_USER} /mnt/yesno /mnt/yesno/data /mnt/yesno/snapshots"
             ),
-            Self::Lvm => format!("chown {DAEMON_USER}:{DAEMON_USER} /mnt/yesno/data"),
+            Self::Lvm | Self::LogWrites => {
+                format!("chown {DAEMON_USER}:{DAEMON_USER} /mnt/yesno/data")
+            }
         }
     }
 }
@@ -153,6 +167,17 @@ struct Vm {
     /// The disks this guest booted from, kept so a power cut can boot them again.
     overlay: PathBuf,
     data: PathBuf,
+    /// The `dm-log-writes` log disk, for the `logwrites` backend's run.
+    log_disk: Option<PathBuf>,
+}
+
+/// The disks a guest boots with: its root overlay, the data disk, and for
+/// the `logwrites` backend's run the log disk.
+#[derive(Clone, Copy)]
+struct GuestDisks<'a> {
+    root: &'a Path,
+    data: &'a Path,
+    log: Option<&'a Path>,
 }
 
 struct GuestConsole {
@@ -335,6 +360,9 @@ impl Vm {
             Backend::Zfs => self.command("zfs list -H -t snapshot -o name -r yesno-e2e")?,
             Backend::Btrfs => self.command("btrfs subvolume list -o /mnt/yesno/snapshots")?,
             Backend::Lvm => self.command("lvs --noheadings -o lv_name yesno-e2e")?,
+            Backend::LogWrites => {
+                return Err("the logwrites guest has no snapshot provider".into());
+            }
         };
         Ok(output
             .lines()
@@ -438,6 +466,10 @@ pub struct FilesystemState {
     /// Guest boots so far, which names each boot's logs.
     boots: u32,
     writer: Option<Writer>,
+    /// The parsed `dm-log-writes` log of a finished `logwrites` run.
+    write_log: Option<WriteLog>,
+    /// Device states built so far, which names each one's files.
+    replays: u32,
 }
 
 /// A host-side writer that inserts one ordinal per commit over the guest's
@@ -657,6 +689,282 @@ fn s3_list(port: u16, prefix: &str) -> Result<Vec<String>, String> {
     }
 }
 
+/// The `logwrites` backend's data disk. ext4 writes every inode table at
+/// `mkfs` time and the log copies them, so this stays small.
+const LOGWRITES_DATA_SIZE: &str = "1G";
+const LOGWRITES_DATA_BYTES: u64 = 1 << 30;
+
+// The `dm-log-writes` on-disk format, as the kernel's target writes it: a
+// super block in the first logical block, then one entry header per logical
+// block, each write's data in the blocks right after its header. Sector and
+// length fields count the data device's logical blocks.
+const WRITE_LOG_MAGIC: u64 = 0x006A_7366_7773_6872;
+const WRITE_LOG_VERSION: u64 = 1;
+const LOG_FLUSH: u64 = 1 << 0;
+const LOG_FUA: u64 = 1 << 1;
+const LOG_DISCARD: u64 = 1 << 2;
+const LOG_MARK: u64 = 1 << 3;
+
+/// One entry of a `dm-log-writes` log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LoggedWrite {
+    /// First logical block written, on the data device.
+    sector: u64,
+    /// Logical blocks written or discarded.
+    sectors: u64,
+    flags: u64,
+    /// Where the written data starts in the log file, in bytes.
+    data_at: u64,
+    mark: Option<String>,
+}
+
+impl LoggedWrite {
+    fn is_mark(&self) -> bool {
+        self.flags & LOG_MARK != 0
+    }
+
+    fn carries_data(&self) -> bool {
+        !self.is_mark() && self.sectors > 0
+    }
+
+    /// The entry as a scenario sees it: `m:<name>` for a mark, otherwise
+    /// `W` ( a write ) or `D` ( a discard ) when it carries blocks, then `F`
+    /// for a flush and `U` for FUA.
+    fn kind(&self) -> String {
+        if let Some(name) = &self.mark {
+            return format!("m:{name}");
+        }
+        let mut kind = String::new();
+        if self.sectors > 0 {
+            kind.push(if self.flags & LOG_DISCARD != 0 {
+                'D'
+            } else {
+                'W'
+            });
+        }
+        if self.flags & LOG_FLUSH != 0 {
+            kind.push('F');
+        }
+        if self.flags & LOG_FUA != 0 {
+            kind.push('U');
+        }
+        kind
+    }
+}
+
+/// A finished `logwrites` run: its log, and the root disk its replays boot.
+struct WriteLog {
+    path: PathBuf,
+    block: u64,
+    entries: Vec<LoggedWrite>,
+    root_overlay: PathBuf,
+}
+
+fn read_u64(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+}
+
+/// Parse a `dm-log-writes` log. Returns the logical block size and entries.
+fn parse_write_log(
+    log: &mut (impl std::io::Read + std::io::Seek),
+) -> Result<(u64, Vec<LoggedWrite>), String> {
+    use std::io::SeekFrom;
+    let len = log
+        .seek(SeekFrom::End(0))
+        .map_err(|error| format!("cannot size the write log: {error}"))?;
+    let mut read_at = |at: u64, buf: &mut [u8]| -> Result<(), String> {
+        log.seek(SeekFrom::Start(at))
+            .and_then(|_| log.read_exact(buf))
+            .map_err(|error| format!("cannot read the write log at byte {at}: {error}"))
+    };
+    let mut super_block = [0u8; 28];
+    read_at(0, &mut super_block)?;
+    if read_u64(&super_block, 0) != WRITE_LOG_MAGIC {
+        return Err("the write log has no dm-log-writes super block".into());
+    }
+    let version = read_u64(&super_block, 8);
+    if version != WRITE_LOG_VERSION {
+        return Err(format!(
+            "the write log is version {version}, not {WRITE_LOG_VERSION}"
+        ));
+    }
+    let count = read_u64(&super_block, 16);
+    let block = u64::from(u32::from_le_bytes(super_block[24..28].try_into().unwrap()));
+    if !(512..=65536).contains(&block) || !block.is_power_of_two() {
+        return Err(format!(
+            "the write log's block size {block} is not a block size"
+        ));
+    }
+    let mut entries = Vec::with_capacity(count.min(1 << 20) as usize);
+    let mut at = block;
+    let mut header = vec![0u8; block as usize];
+    for index in 0..count {
+        if at + block > len {
+            return Err(format!(
+                "the write log ends inside entry {index} of {count}"
+            ));
+        }
+        read_at(at, &mut header)?;
+        at += block;
+        let (sector, sectors, flags, data_len) = (
+            read_u64(&header, 0),
+            read_u64(&header, 8),
+            read_u64(&header, 16),
+            read_u64(&header, 24),
+        );
+        let mut mark = None;
+        let data_at = at;
+        if flags & LOG_MARK != 0 {
+            let end = 32usize
+                .checked_add(data_len as usize)
+                .filter(|end| *end <= header.len())
+                .ok_or_else(|| {
+                    format!("write log entry {index} has a mark longer than its block")
+                })?;
+            mark = Some(String::from_utf8_lossy(&header[32..end]).into_owned());
+        } else if data_len != 0 {
+            return Err(format!(
+                "write log entry {index} carries inline data, which this reader does not replay"
+            ));
+        } else if flags & LOG_DISCARD == 0 {
+            at = sectors
+                .checked_mul(block)
+                .and_then(|bytes| at.checked_add(bytes))
+                .filter(|end| *end <= len)
+                .ok_or_else(|| format!("write log entry {index}'s data runs past the log"))?;
+        }
+        entries.push(LoggedWrite {
+            sector,
+            sectors,
+            flags,
+            data_at,
+            mark,
+        });
+    }
+    Ok((block, entries))
+}
+
+/// Which of the writes no flush had yet made durable a device state keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Keep {
+    /// Every one, in order: the cache had written everything back.
+    All,
+    /// None of them: the cache lost all it held.
+    None,
+    /// An arbitrary subset, drawn from this seed: the cache wrote some back,
+    /// in whatever order it chose.
+    Random(u64),
+}
+
+/// What one device state was built from.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DeviceState {
+    /// Entries a flush or FUA had made durable before the point.
+    durable: usize,
+    /// Writes before the point that nothing had made durable.
+    volatile: usize,
+    /// Of those, the ones this state keeps.
+    kept: usize,
+}
+
+/// Choose the entries a device with a volatile write cache can hold after
+/// losing power once the first `point` entries had completed.
+///
+/// `dm-log-writes` logs a write that is neither flush nor FUA only when a
+/// flush completes, together with every such write that completed before it,
+/// and logs a FUA write as soon as it completes. So an entry before the last
+/// flush in `entries[..point]` is durable ( the flush covered it ), a FUA
+/// write is durable wherever it is, and every other write after that flush,
+/// including the flush's own data unless it was also FUA, is in the cache: it
+/// may be on the medium or not, independently of the others.
+fn crash_state(entries: &[LoggedWrite], point: usize, keep: Keep) -> (Vec<usize>, DeviceState) {
+    let point = point.min(entries.len());
+    let barrier = entries[..point]
+        .iter()
+        .rposition(|entry| entry.flags & LOG_FLUSH != 0);
+    let mut chosen = Vec::new();
+    let mut state = DeviceState::default();
+    for (index, entry) in entries[..point].iter().enumerate() {
+        if !entry.carries_data() {
+            continue;
+        }
+        let durable = barrier.is_some_and(|barrier| index < barrier) || entry.flags & LOG_FUA != 0;
+        if durable {
+            state.durable += 1;
+            chosen.push(index);
+            continue;
+        }
+        state.volatile += 1;
+        let kept = match keep {
+            Keep::All => true,
+            Keep::None => false,
+            Keep::Random(seed) => {
+                // splitmix64 of ( seed, which volatile write ): reproducible
+                // from the seed, and well mixed even for seeds 0, 1, 2.
+                let mut z =
+                    seed.wrapping_add((state.volatile as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                (z ^ (z >> 31)) >> 63 == 1
+            }
+        };
+        if kept {
+            state.kept += 1;
+            chosen.push(index);
+        }
+    }
+    (chosen, state)
+}
+
+/// Write the chosen entries, in log order, onto a zeroed device image.
+fn build_device(
+    log: &WriteLog,
+    chosen: &[usize],
+    device: &Path,
+    device_bytes: u64,
+) -> Result<(), String> {
+    use std::os::unix::fs::FileExt as _;
+    let source =
+        File::open(&log.path).map_err(|error| format!("cannot open the write log: {error}"))?;
+    let target = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(device)
+        .map_err(|error| format!("cannot create {}: {error}", device.display()))?;
+    target
+        .set_len(device_bytes)
+        .map_err(|error| format!("cannot size {}: {error}", device.display()))?;
+    const CHUNK: u64 = 4 << 20;
+    let mut buffer = vec![0u8; CHUNK as usize];
+    for &index in chosen {
+        let entry = &log.entries[index];
+        let start = entry.sector * log.block;
+        let bytes = entry.sectors * log.block;
+        if start + bytes > device_bytes {
+            return Err(format!(
+                "write log entry {index} writes past the {device_bytes}-byte device"
+            ));
+        }
+        let discard = entry.flags & LOG_DISCARD != 0;
+        let mut done = 0;
+        while done < bytes {
+            let step = (bytes - done).min(CHUNK) as usize;
+            if discard {
+                buffer[..step].fill(0);
+            } else {
+                source
+                    .read_exact_at(&mut buffer[..step], entry.data_at + done)
+                    .map_err(|error| format!("cannot read write log entry {index}: {error}"))?;
+            }
+            target
+                .write_all_at(&buffer[..step], start + done)
+                .map_err(|error| format!("cannot write {}: {error}", device.display()))?;
+            done += step as u64;
+        }
+    }
+    Ok(())
+}
+
 fn image_path(variable: &str, default: &str) -> PathBuf {
     std::env::var_os(variable).map_or_else(|| PathBuf::from(default), PathBuf::from)
 }
@@ -698,13 +1006,17 @@ fn guest_console() -> &'static str {
     }
 }
 
-fn guest_root_device() -> &'static str {
+/// The root disk's device name, given how many block devices the guest has.
+/// The root disk is always declared first.
+fn guest_root_device(block_devices: usize) -> String {
     if cfg!(target_arch = "x86_64") {
-        "/dev/vda"
+        "/dev/vda".to_owned()
     } else {
         // QEMU's ARM virtio-mmio transports are enumerated in reverse command
-        // order: the first declared block device becomes vdb.
-        "/dev/vdb"
+        // order: the first declared block device takes the last letter, vdb
+        // beside one data disk and vdc beside a data disk and a log disk.
+        let last = b'a' + u8::try_from(block_devices - 1).expect("a handful of disks");
+        format!("/dev/vd{}", last as char)
     }
 }
 
@@ -881,6 +1193,7 @@ fn server_config(backend: Backend, wal_cap: usize) -> Result<String, String> {
         Backend::Btrfs => {
             "backend = \"btrfs\"\nbtrfs_snapshot_dir = \"/mnt/yesno/snapshots\"\nallow_direct_path = true\nlease_ttl_secs = 300"
         }
+        Backend::LogWrites => "backend = \"disabled\"",
         Backend::Lvm => {
             "backend = \"lvm\"\nallow_direct_path = true\nlease_ttl_secs = 300\n\n[server.snapshot.lvm]\nsource_mount = \"/mnt/yesno/data\"\nvolume_group = \"yesno-e2e\"\nlogical_volume = \"data\"\nmount_dir = \"/mnt/yesno/snapshots\"\nfilesystem = \"ext4\"\nsnapshot_size_gib = 1\noperation_timeout_secs = 30"
         }
@@ -971,6 +1284,27 @@ impl FilesystemState {
 
         let overlay = root.join(format!("{}-root.qcow2", backend.name()));
         let data = root.join(format!("{}-data.raw", backend.name()));
+        // Every byte written to the logged device is copied into the log, so
+        // its data disk is small: `mkfs.ext4` writes every inode table up
+        // front, and a 4 GiB disk would log 64 MiB of them before the daemon
+        // starts.
+        let data_size = if backend == Backend::LogWrites {
+            LOGWRITES_DATA_SIZE
+        } else {
+            "4G"
+        };
+        let log_disk = (backend == Backend::LogWrites).then(|| root.join("logwrites-log.raw"));
+        if let Some(log_disk) = &log_disk {
+            checked_output(
+                "qemu-img log disk creation",
+                Command::new("qemu-img")
+                    .args(["create", "-f", "raw"])
+                    .arg(log_disk)
+                    .arg("8G")
+                    .output()
+                    .map_err(|error| format!("cannot start qemu-img: {error}"))?,
+            )?;
+        }
         checked_output(
             "qemu-img root overlay creation",
             Command::new("qemu-img")
@@ -985,14 +1319,24 @@ impl FilesystemState {
             Command::new("qemu-img")
                 .args(["create", "-f", "raw"])
                 .arg(&data)
-                .arg("4G")
+                .arg(data_size)
                 .output()
                 .map_err(|error| format!("cannot start qemu-img: {error}"))?,
         )?;
 
         let flight_port = free_port()?;
         let control_port = free_port()?;
-        self.boot(root, backend, &overlay, &data, flight_port, control_port)?;
+        self.boot(
+            root,
+            backend,
+            GuestDisks {
+                root: &overlay,
+                data: &data,
+                log: log_disk.as_deref(),
+            },
+            flight_port,
+            control_port,
+        )?;
         let setup = match backend {
             Backend::Zfs => {
                 "modprobe zfs && zpool create -f -m /var/lib/yesno yesno-e2e /dev/disk/by-id/virtio-data && zfs set snapdir=visible yesno-e2e && zfs create -o mountpoint=/var/lib/yesno-restore yesno-e2e/restore"
@@ -1005,6 +1349,14 @@ impl FilesystemState {
             }
             Backend::Lvm => {
                 "modprobe dm_snapshot && pvcreate -ff -y /dev/disk/by-id/virtio-data && vgcreate yesno-e2e /dev/disk/by-id/virtio-data && lvcreate -L 2G -n data yesno-e2e && mkfs.ext4 -q /dev/yesno-e2e/data && mkdir -p /mnt/yesno/data /mnt/yesno/snapshots && mount /dev/yesno-e2e/data /mnt/yesno/data"
+            }
+            // The log covers the device from its first write, so replaying it
+            // onto zeroes rebuilds the filesystem too. `nodiscard` keeps
+            // `mkfs` from logging a discard of the whole device, and the two
+            // `lazy_*_init=0` keep the kernel's background zeroing out of the
+            // log the daemon's writes are in.
+            Backend::LogWrites => {
+                "modprobe dm-log-writes && dmsetup create logged --table \"0 $(blockdev --getsz /dev/disk/by-id/virtio-data) log-writes /dev/disk/by-id/virtio-data /dev/disk/by-id/virtio-log\" && mkfs.ext4 -q -E nodiscard,lazy_itable_init=0,lazy_journal_init=0 /dev/mapper/logged && mkdir -p /mnt/yesno/data && mount /dev/mapper/logged /mnt/yesno/data"
             }
         };
         self.vm_mut()?.command(setup)?;
@@ -1073,11 +1425,15 @@ impl FilesystemState {
         &mut self,
         root: &Path,
         backend: Backend,
-        overlay: &Path,
-        data: &Path,
+        disks: GuestDisks<'_>,
         flight_port: u16,
         control_port: u16,
     ) -> Result<(), String> {
+        let GuestDisks {
+            root: overlay,
+            data,
+            log: log_disk,
+        } = disks;
         let kernel = image_path("YESNO_E2E_GUEST_KERNEL", "/opt/yesno-e2e/vmlinuz");
         let suffix = match self.boots {
             0 => String::new(),
@@ -1104,11 +1460,20 @@ impl FilesystemState {
         );
         let append = format!(
             "root={} rootfstype=ext4 rw rootwait console={} net.ifnames=0 biosdevname=0 systemd.show_status=yes",
-            guest_root_device(),
+            guest_root_device(if log_disk.is_some() { 3 } else { 2 }),
             guest_console()
         );
         let root_device = guest_block_device("root");
         let data_device = guest_block_device("data");
+        let mut log_drive = Vec::new();
+        if let Some(log_disk) = log_disk {
+            log_drive.extend([
+                "-drive".to_owned(),
+                format!("if=none,id=log,file={},format=raw", log_disk.display()),
+                "-device".to_owned(),
+                guest_block_device("log"),
+            ]);
+        }
         let mut child = Command::new(qemu_binary())
             .args(["-machine", qemu_machine(), "-accel", "kvm", "-cpu", "host"])
             .args([
@@ -1130,6 +1495,7 @@ impl FilesystemState {
                 &format!("if=none,id=data,file={},format=raw", data.display()),
             ])
             .args(["-device", &data_device])
+            .args(&log_drive)
             .args(["-netdev", &forwarding, "-device", guest_net_device()])
             .args(["-no-reboot"])
             .stdout(Stdio::from(process_log))
@@ -1155,6 +1521,7 @@ impl FilesystemState {
             backend,
             overlay: overlay.to_owned(),
             data: data.to_owned(),
+            log_disk: log_disk.map(Path::to_owned),
         });
 
         self.vm_mut()?
@@ -1842,11 +2209,17 @@ impl FilesystemState {
     /// whatever sat in its page cache unflushed is gone, which a killed
     /// `yesnod` alone cannot show because the guest kernel would still hold
     /// its writes. What QEMU itself had written is in the host's page cache
-    /// and survives, so this models a device that honours flushes; a drive
-    /// that reorders or drops its own cache is out of reach of this harness.
+    /// and survives, so this models a device that keeps everything it was
+    /// handed. A drive that loses what its own cache held is the `logwrites`
+    /// backend's job ( `fs_logwrites_replay` ).
     fn power_cut(&mut self, root: &Path) -> Result<(), String> {
         if self.archive_running {
             return Err("stop the archive sidecar before cutting the power".into());
+        }
+        if self.vm()?.backend == Backend::LogWrites {
+            return Err(
+                "the logwrites guest is not power-cut: end it with fs_logwrites_stop() and build crash states with fs_logwrites_replay()".into(),
+            );
         }
         let vm = self
             .vm
@@ -1857,7 +2230,17 @@ impl FilesystemState {
         // `Vm`'s drop is the cut: `Child::kill` is SIGKILL, then a wait.
         drop(vm);
         self.lease = None;
-        self.boot(root, backend, &overlay, &data, flight_port, control_port)?;
+        self.boot(
+            root,
+            backend,
+            GuestDisks {
+                root: &overlay,
+                data: &data,
+                log: None,
+            },
+            flight_port,
+            control_port,
+        )?;
         let remount = match backend {
             Backend::Zfs => {
                 "modprobe zfs && (zpool list yesno-e2e >/dev/null 2>&1 || zpool import -f yesno-e2e)"
@@ -1868,6 +2251,7 @@ impl FilesystemState {
             Backend::Lvm => {
                 "modprobe dm_snapshot && vgchange -ay yesno-e2e && mkdir -p /mnt/yesno/data && (mountpoint -q /mnt/yesno/data || mount /dev/yesno-e2e/data /mnt/yesno/data)"
             }
+            Backend::LogWrites => unreachable!("refused above"),
         };
         self.vm_mut()?.command(remount)?;
         self.vm_mut()?
@@ -1879,6 +2263,143 @@ impl FilesystemState {
                 .command("systemctl start yesno-snapshot-agent.service")?;
         }
         self.wait_server(SERVER_WAIT)
+    }
+
+    /// Record a named mark in the write log, after every write that had
+    /// completed and been flushed by now.
+    fn logwrites_mark(&mut self, name: &str) -> Result<(), String> {
+        if self.vm()?.backend != Backend::LogWrites {
+            return Err("marks need the logwrites backend".into());
+        }
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err(format!("mark name {name:?} must be 1-64 of [A-Za-z0-9._-]"));
+        }
+        self.vm_mut()?
+            .command(&format!("dmsetup message logged 0 mark {name}"))?;
+        Ok(())
+    }
+
+    /// Stop the daemon, unmount, close the log and power the guest off, then
+    /// parse the log. Returns each entry's kind.
+    fn logwrites_stop(&mut self) -> Result<Vec<String>, String> {
+        if self.vm()?.backend != Backend::LogWrites {
+            return Err("fs_logwrites_stop() needs the logwrites backend".into());
+        }
+        if self.writer.is_some() || self.archive_running {
+            return Err("stop the writer and the archive sidecar first".into());
+        }
+        self.vm_mut()?.stop_server()?;
+        // The closing mark updates the log's super block, which the target
+        // rewrites only on a mark or a FUA write, so the entry count covers
+        // everything unmounting flushed.
+        let status = self.vm_mut()?.command(
+            "umount /mnt/yesno/data && dmsetup message logged 0 mark end && dmsetup status logged && dmsetup remove logged && sync",
+        )?;
+        let vm = self.vm.take().ok_or("no filesystem guest")?;
+        let path = vm
+            .log_disk
+            .clone()
+            .ok_or("the logwrites guest has no log disk")?;
+        let root_overlay = vm.overlay.clone();
+        drop(vm);
+        self.lease = None;
+        let mut file = File::open(&path)
+            .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+        let (block, entries) = parse_write_log(&mut file)?;
+        // Removing the target appends its own `dm-log-writes-end` mark.
+        let closing = entries
+            .iter()
+            .rev()
+            .find(|entry| entry.mark.as_deref() != Some("dm-log-writes-end"));
+        if closing.and_then(|entry| entry.mark.as_deref()) != Some("end") {
+            let tail: Vec<_> = entries
+                .iter()
+                .rev()
+                .take(8)
+                .map(LoggedWrite::kind)
+                .collect();
+            return Err(format!(
+                "the write log does not end with its closing mark: {} entries parsed, the last ( newest first ) {tail:?}; the target's status was {:?}",
+                entries.len(),
+                status.trim()
+            ));
+        }
+        let kinds = entries.iter().map(LoggedWrite::kind).collect();
+        self.write_log = Some(WriteLog {
+            path,
+            block,
+            entries,
+            root_overlay,
+        });
+        Ok(kinds)
+    }
+
+    /// Build the device a power loss after the first `point` log entries
+    /// could have left, boot a guest on it, and start the daemon there.
+    fn logwrites_replay(
+        &mut self,
+        root: &Path,
+        point: usize,
+        keep: Keep,
+    ) -> Result<DeviceState, String> {
+        if self.vm.is_some() {
+            return Err("a filesystem guest is still running; fs_cleanup() it first".into());
+        }
+        let log = self
+            .write_log
+            .as_ref()
+            .ok_or("no write log; run fs_logwrites_stop() first")?;
+        if point > log.entries.len() {
+            return Err(format!(
+                "point {point} is past the log's {} entries",
+                log.entries.len()
+            ));
+        }
+        let (chosen, state) = crash_state(&log.entries, point, keep);
+        self.replays += 1;
+        let n = self.replays;
+        let device = root.join(format!("logwrites-replay{n}.raw"));
+        let overlay = root.join(format!("logwrites-replay{n}-root.qcow2"));
+        // Each state is booted once and then only read for its logs, so the
+        // previous one's disks go before the next is built.
+        if n > 1 {
+            let _ = std::fs::remove_file(root.join(format!("logwrites-replay{}.raw", n - 1)));
+            let _ =
+                std::fs::remove_file(root.join(format!("logwrites-replay{}-root.qcow2", n - 1)));
+        }
+        build_device(log, &chosen, &device, LOGWRITES_DATA_BYTES)?;
+        checked_output(
+            "qemu-img replay root overlay creation",
+            Command::new("qemu-img")
+                .args(["create", "-f", "qcow2", "-F", "qcow2", "-b"])
+                .arg(&log.root_overlay)
+                .arg(&overlay)
+                .output()
+                .map_err(|error| format!("cannot start qemu-img: {error}"))?,
+        )?;
+        let flight_port = free_port()?;
+        let control_port = free_port()?;
+        self.boot(
+            root,
+            Backend::LogWrites,
+            GuestDisks {
+                root: &overlay,
+                data: &device,
+                log: None,
+            },
+            flight_port,
+            control_port,
+        )?;
+        self.vm_mut()?.command(&format!(
+            "mkdir -p /mnt/yesno/data && mount /dev/disk/by-id/virtio-data /mnt/yesno/data && install -d -m 0755 -o {DAEMON_USER} -g {DAEMON_USER} /run/yesno && systemctl start yesnod.service"
+        ))?;
+        self.wait_server(SERVER_WAIT)?;
+        Ok(state)
     }
 
     fn cleanup(&mut self) -> Result<(), String> {
@@ -2204,6 +2725,50 @@ impl World {
                     .map_err(|error| fs_err(verb, error))?;
                 Ok(whole_obj(expected))
             }
+            "fs_logwrites_mark" => {
+                a.exact(1)?;
+                a.no_kwargs()?;
+                let name = a.str_at(0)?.to_owned();
+                self.filesystems
+                    .logwrites_mark(&name)
+                    .map_err(|error| fs_err(verb, error))?;
+                Ok(MontyObject::None)
+            }
+            "fs_logwrites_stop" => {
+                a.exact(0)?;
+                a.no_kwargs()?;
+                let kinds = self
+                    .filesystems
+                    .logwrites_stop()
+                    .map_err(|error| fs_err(verb, error))?;
+                Ok(MontyObject::List(
+                    kinds.into_iter().map(MontyObject::String).collect(),
+                ))
+            }
+            "fs_logwrites_replay" => {
+                a.between(2, 3)?;
+                a.no_kwargs()?;
+                let point = a.usize_at(0)?;
+                let keep = match a.str_at(1)? {
+                    "all" => Keep::All,
+                    "none" => Keep::None,
+                    "random" => Keep::Random(a.u64(2)?),
+                    other => {
+                        return Err(value_err(format!(
+                            "{verb}(): keep must be 'all', 'none' or 'random', got '{other}'"
+                        )))
+                    }
+                };
+                let state = self
+                    .filesystems
+                    .logwrites_replay(&self.root, point, keep)
+                    .map_err(|error| fs_err(verb, error))?;
+                Ok(dict(vec![
+                    ("durable", whole_obj(state.durable)),
+                    ("volatile", whole_obj(state.volatile)),
+                    ("kept", whole_obj(state.kept)),
+                ]))
+            }
             "fs_cleanup" => {
                 a.exact(0)?;
                 a.no_kwargs()?;
@@ -2214,5 +2779,131 @@ impl World {
             }
             _ => Err(value_err(format!("{verb}() is not a filesystem verb"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A log in the kernel's layout: super block, then per entry a header
+    /// block and, for a write, its data blocks.
+    fn synthetic_log(block: usize, entries: &[(u64, u64, u64, &[u8])]) -> Vec<u8> {
+        let mut log = vec![0u8; block];
+        log[0..8].copy_from_slice(&WRITE_LOG_MAGIC.to_le_bytes());
+        log[8..16].copy_from_slice(&WRITE_LOG_VERSION.to_le_bytes());
+        log[16..24].copy_from_slice(&(entries.len() as u64).to_le_bytes());
+        log[24..28].copy_from_slice(&(block as u32).to_le_bytes());
+        for &(sector, sectors, flags, payload) in entries {
+            let mut header = vec![0u8; block];
+            header[0..8].copy_from_slice(&sector.to_le_bytes());
+            header[8..16].copy_from_slice(&sectors.to_le_bytes());
+            header[16..24].copy_from_slice(&flags.to_le_bytes());
+            if flags & LOG_MARK != 0 {
+                header[24..32].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+                header[32..32 + payload.len()].copy_from_slice(payload);
+                log.extend_from_slice(&header);
+            } else {
+                log.extend_from_slice(&header);
+                if flags & LOG_DISCARD == 0 {
+                    let mut data = payload.to_vec();
+                    data.resize(sectors as usize * block, 0);
+                    log.extend_from_slice(&data);
+                }
+            }
+        }
+        log
+    }
+
+    #[test]
+    fn a_write_log_parses_into_its_entries() {
+        let log = synthetic_log(
+            512,
+            &[
+                (8, 2, 0, b"aa"),
+                (0, 0, LOG_FLUSH, b""),
+                (0, 0, LOG_MARK, b"acked-0"),
+                (16, 1, LOG_FUA | LOG_FLUSH, b"cc"),
+                (4, 4, LOG_DISCARD, b""),
+            ],
+        );
+        let (block, entries) = parse_write_log(&mut std::io::Cursor::new(&log)).unwrap();
+        assert_eq!(block, 512);
+        let kinds: Vec<_> = entries.iter().map(LoggedWrite::kind).collect();
+        assert_eq!(kinds, ["W", "F", "m:acked-0", "WFU", "D"]);
+        assert_eq!(&log[entries[0].data_at as usize..][..2], b"aa");
+        assert_eq!(&log[entries[3].data_at as usize..][..2], b"cc");
+        assert_eq!(entries[4].sectors, 4);
+
+        let mut short = log.clone();
+        short.truncate(log.len() - 600);
+        assert!(parse_write_log(&mut std::io::Cursor::new(&short)).is_err());
+        let mut bad = log;
+        bad[0] ^= 1;
+        assert!(parse_write_log(&mut std::io::Cursor::new(&bad)).is_err());
+    }
+
+    /// Before the last flush everything is durable, FUA is durable anywhere,
+    /// and every other write after that flush is up to the cache.
+    #[test]
+    fn a_crash_state_keeps_what_flushes_made_durable() {
+        let write = |flags| LoggedWrite {
+            sector: 0,
+            sectors: 1,
+            flags,
+            data_at: 0,
+            mark: None,
+        };
+        let flush = LoggedWrite {
+            sectors: 0,
+            ..write(LOG_FLUSH)
+        };
+        let entries = vec![
+            write(0),         // 0: covered by the flush at 2
+            write(0),         // 1: covered by the flush at 2
+            flush.clone(),    // 2
+            write(LOG_FUA),   // 3: durable on its own
+            write(0),         // 4: volatile until the flush at 5 covers it
+            write(LOG_FLUSH), // 5: a flush carrying data; its own data is volatile
+            write(0),         // 6: volatile
+        ];
+        let (chosen, state) = crash_state(&entries, 7, Keep::None);
+        assert_eq!(chosen, [0, 1, 3, 4]);
+        assert_eq!(
+            state,
+            DeviceState {
+                durable: 4,
+                volatile: 2,
+                kept: 0
+            }
+        );
+
+        let (chosen, state) = crash_state(&entries, 5, Keep::None);
+        assert_eq!(chosen, [0, 1, 3]);
+        assert_eq!(
+            state,
+            DeviceState {
+                durable: 3,
+                volatile: 1,
+                kept: 0
+            }
+        );
+        let (chosen, _) = crash_state(&entries, 5, Keep::All);
+        assert_eq!(chosen, [0, 1, 3, 4]);
+
+        let (chosen, state) = crash_state(&entries, 2, Keep::None);
+        assert!(chosen.is_empty());
+        assert_eq!(state.volatile, 2);
+
+        let mut seen = std::collections::BTreeSet::new();
+        for seed in 0..64 {
+            let (chosen, state) = crash_state(&entries, 7, Keep::Random(seed));
+            assert!(chosen.starts_with(&[0, 1, 3, 4]));
+            assert_eq!(state.durable, 4);
+            assert_eq!(state.kept, chosen.len() - 4);
+            assert_eq!(crash_state(&entries, 7, Keep::Random(seed)).0, chosen);
+            seen.insert(chosen);
+        }
+        assert_eq!(seen.len(), 4, "every subset of the two volatile writes");
     }
 }

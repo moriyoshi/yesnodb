@@ -6,7 +6,8 @@
 # Here the guest kernel dies with QEMU: a commit yesnod acknowledged before its
 # bytes reached the disk is lost, and the comparison below names it. What it
 # cannot show is a drive that reorders or drops its own write cache, because
-# QEMU's writes land in the host's page cache, which outlives the cut.
+# QEMU's writes land in the host's page cache, which outlives the cut;
+# `device_cache.py` builds those states from a log of the device's writes.
 #
 # Every backend the gate boots: ext4 on LVM, the conventional filesystem a
 # default deployment most likely runs on, then ZFS and Btrfs, whose

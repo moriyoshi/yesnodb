@@ -8617,3 +8617,53 @@ asserts the held bytes equal `events.yev` after appends, after a compaction,
 and after a reopen that trims a torn tail, and that a replay after every
 sequence from 0 to past the head yields exactly the contiguous sequences
 after it.
+
+## 2026-12-07: a drive's volatile write cache, rebuilt from a write log
+
+`power-loss-test`'s device half. `power_loss.py` cuts QEMU, whose writes sit
+in the host's page cache and outlive the cut, so it models a device that keeps
+everything it was handed. A drive with a write cache promises only what a
+flush or a FUA write made durable.
+
+**What made it reachable.** `dm-log-writes` needs root, which the host does
+not give us, but the QEMU guest is root, and Ubuntu 24.04's
+`linux-image-virtual` ships `dm-log-writes.ko`. So the `logwrites` backend
+puts ext4 directly on a log-writes target over the data disk, with the log on
+a third disk; the host reads the log file after the guest powers off.
+
+**What the log means, from the target's source.** A write that is neither
+flush nor FUA is not logged when it completes: it waits on the target's
+unflushed list and is logged, with every other such write, when the next flush
+completes, followed by that flush. A FUA write is logged at completion. A mark
+is logged when it is sent. So everything before the last flush in a prefix
+was made durable by it, a FUA write is durable wherever it is, and every other
+write after that flush ( including a flush's own data unless it was also FUA )
+was in the cache and may or may not have reached the medium, independently of
+the others. Removing the target appends its own `dm-log-writes-end` mark, and
+the super block's count is rewritten only on a FUA write or a mark, which is
+why the run ends with a mark of its own before the removal.
+
+**The marks are the oracle's clock.** The scenario drops a mark after each
+acknowledged batch. The batch's flush completed before the daemon
+acknowledged it, so the flush is in the log before the mark: any state built
+from a prefix that passes the mark must hold the batch. A state may hold the
+batch in flight at the point, and nothing later.
+
+**Results.** 155 entries after the daemon started: 89 cached writes, 16 FUA
+writes, 21 flushes, 13 flush-and-FUA. The daemon flushes every commit, so most
+flushes cover one or two writes; the scenario therefore takes its cache-loss
+points at the flushes with the most writes waiting ( 6-7 here ), and its
+acknowledgement points right after a mark with nothing kept. 8 states pass in
+~26 s in the gate. **Calibrated** with the no-op `fsync` family preloaded into
+`yesnod` ( against the first version of the point selection, which spaced the
+points evenly ): it fails at its first state with all 480 acknowledged
+ordinals lost.
+
+**Two harness defects found on the way.** On aarch64 the guest's virtio-mmio
+disks are numbered in reverse declaration order, so the root disk is `vdb`
+beside one data disk and `vdc` beside two; `guest_root_device` now takes the
+disk count. And a seeded subset drawn from the low bit of xorshift kept 7 of
+7 writes for seed 0; it is splitmix64 now.
+
+**Not modelled.** Reordering across a flush, which a drive may not do; ZFS
+and Btrfs under the same log ( ext4 only ); Windows.
