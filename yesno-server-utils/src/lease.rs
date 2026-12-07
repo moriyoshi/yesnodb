@@ -176,10 +176,23 @@ impl ArchiveStore {
         self.publish_state(local_path, state).await
     }
 
+    /// Extend this owner's lease by compare-and-swap.
+    ///
+    /// Two ways a refused swap is not a takeover, and both were seen to end
+    /// the sidecar as "fenced by another owner" against a store whose swap is
+    /// atomic. The sidecar renews from its lease loop, its retention loop and
+    /// every state publication, concurrently, and two renewals that read one
+    /// version race: the loser was refused by its own owner's write. So
+    /// renewals here are serialized. And a renewal cancelled after its put
+    /// landed, as an aborted task's is, leaves a version the store has moved
+    /// past. So a refusal re-reads the lease, and when it still names this
+    /// owner, swaps once more against what it read. A lease that names anyone
+    /// else is a takeover and is refused, whatever this owner last saw.
     pub(crate) async fn renew_writer_lease(&self, ttl_secs: u64) -> Result<(), ArchiveError> {
         if self.local_prefix.is_some() {
             return Ok(());
         }
+        let _renewing = self.lease_renewal.lock().await;
         let owner = self.owner_id.lock().unwrap().clone();
         let version = self
             .lease_version
@@ -187,8 +200,31 @@ impl ArchiveStore {
             .unwrap()
             .clone()
             .ok_or("archive writer lease has no conditional version")?;
-        let lease = lease_message(owner, ttl_secs)?;
-        let result = self
+        let version = match self.swap_writer_lease(&owner, ttl_secs, version).await? {
+            Some(result) => result,
+            None => {
+                let Some(current) = self.writer_lease_if_owned_by(&owner).await? else {
+                    return Err("archive writer lease was fenced by another owner".into());
+                };
+                self.swap_writer_lease(&owner, ttl_secs, current)
+                    .await?
+                    .ok_or("archive writer lease was fenced by another owner")?
+            }
+        };
+        *self.lease_version.lock().unwrap() = Some(version);
+        Ok(())
+    }
+
+    /// One conditional write of a lease for `owner`; `None` when the store
+    /// refused it because the lease is no longer at `version`.
+    async fn swap_writer_lease(
+        &self,
+        owner: &[u8],
+        ttl_secs: u64,
+        version: UpdateVersion,
+    ) -> Result<Option<UpdateVersion>, ArchiveError> {
+        let lease = lease_message(owner.to_vec(), ttl_secs)?;
+        match self
             .inner
             .put_opts(
                 &self.path(WRITER_OBJECT),
@@ -196,17 +232,34 @@ impl ArchiveStore {
                 PutOptions::from(PutMode::Update(version)),
             )
             .await
-            .map_err(|error| match error {
-                object_store::Error::Precondition { .. } => {
-                    "archive writer lease was fenced by another owner".into()
-                }
-                other => ArchiveError::from(other),
-            })?;
-        *self.lease_version.lock().unwrap() = Some(result.into());
-        Ok(())
+        {
+            Ok(result) => Ok(Some(result.into())),
+            Err(object_store::Error::Precondition { .. }) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// The lease's current version when it names `owner`; `None` when it
+    /// names another owner or is gone.
+    async fn writer_lease_if_owned_by(
+        &self,
+        owner: &[u8],
+    ) -> Result<Option<UpdateVersion>, ArchiveError> {
+        let result = match self.inner.get(&self.path(WRITER_OBJECT)).await {
+            Ok(result) => result,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let version = UpdateVersion {
+            e_tag: result.meta.e_tag.clone(),
+            version: result.meta.version.clone(),
+        };
+        let current = pb::ArchiveWriterLease::decode(result.bytes().await?)?;
+        Ok((!owner.is_empty() && current.owner_id == owner).then_some(version))
     }
 
     async fn expire_writer_lease(&self) -> Result<(), ArchiveError> {
+        let _renewing = self.lease_renewal.lock().await;
         let owner = self.owner_id.lock().unwrap().clone();
         let version = self
             .lease_version
@@ -259,6 +312,66 @@ mod tests {
                 history_fingerprint: Vec::new(),
             }],
         )
+    }
+
+    /// A store whose writes take long enough that two renewals overlap, as
+    /// they do over a network. `InMemory` alone finishes a put inside one
+    /// poll, so no interleaving could ever be observed against it.
+    fn slow_store() -> Arc<dyn object_store::ObjectStore> {
+        Arc::new(object_store::throttle::ThrottledStore::new(
+            InMemory::new(),
+            object_store::throttle::ThrottleConfig {
+                wait_put_per_call: std::time::Duration::from_millis(20),
+                ..Default::default()
+            },
+        ))
+    }
+
+    #[tokio::test]
+    async fn concurrent_renewals_by_the_owner_do_not_fence_it() {
+        // The sidecar renews from its lease loop, its retention loop and every
+        // state publication, concurrently. Against a store with a real
+        // compare-and-swap, two renewals that read the same version race, and
+        // the loser must not be taken for another owner's takeover.
+        let store = ArchiveStore::new(slow_store(), ObjectPath::ROOT);
+        let lease = store.acquire_writer(vec![1; 16], 30).await.unwrap();
+        let (a, b, c) = tokio::join!(lease.renew(30), lease.renew(30), lease.renew(30));
+        a.unwrap();
+        b.unwrap();
+        c.unwrap();
+        lease.renew(30).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_renewal_whose_result_was_lost_does_not_fence_its_owner() {
+        // A renewal cancelled after its put landed, as a task aborted for a
+        // rebootstrap is, leaves the version it read behind while the store has
+        // moved on. The lease is still this owner's, so the next renewal holds.
+        let store = ArchiveStore::new(Arc::new(InMemory::new()), ObjectPath::ROOT);
+        let lease = store.acquire_writer(vec![1; 16], 30).await.unwrap();
+        let stale = store.lease_version.lock().unwrap().clone();
+        lease.renew(30).await.unwrap();
+        *store.lease_version.lock().unwrap() = stale;
+        lease.renew(30).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_renewal_after_another_owner_took_the_lease_is_fenced() {
+        // What the two tests above must not weaken: a lease that now names
+        // someone else is refused, whatever this owner last saw.
+        let inner = Arc::new(InMemory::new());
+        let store = ArchiveStore::new(inner.clone(), ObjectPath::ROOT);
+        let lease = store.acquire_writer(vec![1; 16], 30).await.unwrap();
+        let foreign = lease_message(vec![2; 16], 30).unwrap().encode_to_vec();
+        inner
+            .put(&ObjectPath::from(WRITER_OBJECT), PutPayload::from(foreign))
+            .await
+            .unwrap();
+        let error = lease.renew(30).await.unwrap_err();
+        assert!(
+            error.to_string().contains("fenced by another owner"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

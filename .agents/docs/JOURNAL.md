@@ -8741,3 +8741,26 @@ processes too, so a follower is ready when its role says so *and* it answers a
 read. After a power cut every node is started before any is waited for,
 leaders first, because node 0 may be the follower by then. `yesno get` prints
 its header on stderr, which `fs_await` keeps out of the ordinals.
+
+## 2026-12-07 -- The archive fence flake was the fixture, and it hid a self-fence
+
+**The flake.** `archive_reclaim.py` failed once in `gate-filesystems.sh`. The harness had fenced the sidecar with an unconditional PUT of a foreign `writer.pb`. No renewal was refused afterwards, and a sweep reclaimed the first base (`delete=7`). The Winterbaume log showed every later `writer.pb` PUT answered 200.
+
+**The cause.** A probe released 8 threads at once, each a PUT with `If-Match` on one fresh ETag, for 200 rounds against `winterbaume-server` 0.2.11 in the E2E image. No round had exactly one winner, and most had all eight (1 372 wins over 200 rounds). The check and the write are two steps. So a renewal in flight when the fence landed could pass its check before the fence and write after it. The sidecar renews often, every 2 s from the sweep, every 10 s from the lease loop, and on every state publication, so overlapping that window once is unsurprising. `fs_archive_fence` now reads the lease back one second after writing it, far longer than a put takes, and writes it again until the foreign owner has survived.
+
+**What it hid.** On a store whose compare-and-swap is atomic, the same concurrency hurts the sidecar itself. The lease loop, the retention loop and every `publish_state` each renew from the one shared `lease_version`. Two renewals that read the same version race, and the loser was mapped to "archive writer lease was fenced by another owner", which ends `writer_lease_loop` and with it the process. A renewal cancelled after its put landed does the same: `abort_all` on a rebootstrap leaves a version behind that the store has moved past. Winterbaume let both losers win, so no E2E run could see it. Two failing unit tests showed it: three concurrent renewals over a `ThrottledStore` with 20 ms puts, and a renewal after the stored version was rolled back one step.
+
+**The fix.**
+- Renewals and the release hold an async mutex across the whole read-swap-store.
+- A refused swap re-reads the lease. If it still names this owner, the version was only stale, and the renewal swaps once more against what it read.
+- A lease naming anyone else is refused as before. The new test `a_renewal_after_another_owner_took_the_lease_is_fenced` pins that.
+
+The owner id is 16 random bytes per process, so "names this owner" cannot be satisfied by a taker.
+
+**Sabotage.** With the mutex removed, only the concurrency test fails. With the re-read removed, only the lost-result test fails.
+
+**Not proven.** The original E2E failure was not reproduced on demand; it is a race of a few milliseconds. What is shown is the mechanism, and that the harness now checks for it.
+
+**Left open.** The fixture's non-atomic swap means the guest can only exercise every conditional write the archive relies on sequentially. It is recorded as `winterbaume-conditional-put-is-not-atomic`; reporting it upstream is the user's decision.
+
+**Aside.** The guest's clock read 2026-10-15 while the host's read 2026-12-07. Retention compared guest-stamped times, so the skew did not matter here, and it was not chased.

@@ -189,6 +189,9 @@ pub struct ArchiveStore {
     pub(crate) local_prefix: Option<PathBuf>,
     pub(crate) state_version: Arc<Mutex<Option<UpdateVersion>>>,
     pub(crate) lease_version: Arc<Mutex<Option<UpdateVersion>>>,
+    /// Held across a whole renewal, so this process's renewals, which come
+    /// from several tasks, never race each other on one version.
+    pub(crate) lease_renewal: Arc<tokio::sync::Mutex<()>>,
     pub(crate) lease_ttl_secs: Arc<Mutex<u64>>,
     pub(crate) owner_id: Arc<Mutex<Vec<u8>>>,
 }
@@ -222,6 +225,7 @@ impl ArchiveStore {
             local_prefix,
             state_version: Arc::new(Mutex::new(None)),
             lease_version: Arc::new(Mutex::new(None)),
+            lease_renewal: Arc::new(tokio::sync::Mutex::new(())),
             lease_ttl_secs: Arc::new(Mutex::new(0)),
             owner_id: Arc::new(Mutex::new(Vec::new())),
         })
@@ -235,6 +239,7 @@ impl ArchiveStore {
             local_prefix: None,
             state_version: Arc::new(Mutex::new(None)),
             lease_version: Arc::new(Mutex::new(None)),
+            lease_renewal: Arc::new(tokio::sync::Mutex::new(())),
             lease_ttl_secs: Arc::new(Mutex::new(0)),
             owner_id: Arc::new(Mutex::new(Vec::new())),
         }

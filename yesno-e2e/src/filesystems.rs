@@ -2366,7 +2366,16 @@ impl FilesystemState {
     /// its stored version no longer matches, so its next conditional renewal
     /// is refused. The lease written is already expired, so a sidecar started
     /// afterwards takes it over by compare-and-swap instead of waiting.
+    ///
+    /// Winterbaume's conditional put is not atomic: it checks `If-Match` and
+    /// writes in two steps, and eight puts racing on one ETag measured all
+    /// winning more often than not. A renewal in flight when the replacement
+    /// lands can therefore pass its check before it and write after it,
+    /// erasing the takeover, which is how this scenario once watched an
+    /// unfenced sidecar reclaim. So the replacement is read back after a pause
+    /// far longer than a put takes, and written again until it has survived.
     fn fence_archive(&mut self) -> Result<(), String> {
+        const FOREIGN: [u8; 16] = [0xfe; 16];
         let port = self
             .s3
             .as_ref()
@@ -2374,21 +2383,30 @@ impl FilesystemState {
             .port;
         let lease = yesno_server_utils::archive::pb::ArchiveWriterLease {
             schema_version: yesno_server_utils::archive::SCHEMA_VERSION,
-            owner_id: vec![0xfe; 16],
+            owner_id: FOREIGN.to_vec(),
             expires_unix_millis: 0,
         };
         // `writer.pb` is the archive crate's private name for the lease object.
-        let (status, _) = s3_request(
-            port,
-            "PUT",
-            &format!("/{S3_BUCKET}/{S3_PREFIX}/writer.pb"),
-            &lease.encode_to_vec(),
-        )?;
-        if status == 200 {
-            Ok(())
-        } else {
-            Err(format!("replacing the writer lease returned HTTP {status}"))
+        let target = format!("/{S3_BUCKET}/{S3_PREFIX}/writer.pb");
+        for _ in 0..10 {
+            let (status, _) = s3_request(port, "PUT", &target, &lease.encode_to_vec())?;
+            if status != 200 {
+                return Err(format!("replacing the writer lease returned HTTP {status}"));
+            }
+            std::thread::sleep(Duration::from_secs(1));
+            let (status, body) = s3_request(port, "GET", &target, &[])?;
+            if status != 200 {
+                return Err(format!(
+                    "reading the writer lease back returned HTTP {status}"
+                ));
+            }
+            let held = yesno_server_utils::archive::pb::ArchiveWriterLease::decode(&body[..])
+                .map_err(|error| format!("the writer lease read back is malformed: {error}"))?;
+            if held.owner_id == FOREIGN {
+                return Ok(());
+            }
         }
+        Err("a racing renewal overwrote the replacement writer lease ten times".into())
     }
 
     /// The recovery windows the archive offers, read by the shipped
