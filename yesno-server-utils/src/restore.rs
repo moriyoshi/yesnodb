@@ -454,15 +454,21 @@ async fn list_bases(store: &ArchiveStore, database_uuid: &[u8]) -> Result<Bases,
         .into_iter()
         .filter(|key| key.ends_with("/manifest.pb") && key.contains("/base/"))
         .collect();
-    let fetched: Vec<Result<(String, pb::BaseManifest), String>> =
+    let fetched: Vec<Option<Result<(String, pb::BaseManifest), String>>> =
         futures::stream::iter(keys.into_iter().map(|key| async move {
             // The fetch failing is still fatal, and the bytes being wrong is
             // not. A restore that quietly rooted at an older base because one
             // GET timed out would answer a different recovery point than it
             // was asked for; a manifest this build cannot parse is a property
             // of the object and will not resolve on a retry.
-            let bytes = store.get_bytes(&key).await?;
-            Ok::<_, ArchiveError>(
+            //
+            // A manifest gone since the listing was reclaimed in between: its
+            // base had left the retention window, so it is no recovery point
+            // any more, and it is not listed rather than unreadable.
+            let Some(bytes) = store.get_listed(&key).await? else {
+                return Ok(None);
+            };
+            Ok::<_, ArchiveError>(Some(
                 match pb::BaseManifest::decode(bytes)
                     .map_err(ArchiveError::from)
                     .and_then(|manifest| validate_base_manifest(&manifest).map(|()| manifest))
@@ -470,7 +476,7 @@ async fn list_bases(store: &ArchiveStore, database_uuid: &[u8]) -> Result<Bases,
                     Ok(manifest) => Ok((key, manifest)),
                     Err(error) => Err(format!("{key}: {error}")),
                 },
-            )
+            ))
         }))
         .buffered(ARCHIVE_FETCH_CONCURRENCY)
         .try_collect()
@@ -480,7 +486,7 @@ async fn list_bases(store: &ArchiveStore, database_uuid: &[u8]) -> Result<Bases,
         readable: Vec::new(),
         unreadable: Vec::new(),
     };
-    for one in fetched {
+    for one in fetched.into_iter().flatten() {
         match one {
             Ok((key, manifest)) if manifest.database_uuid == database_uuid => {
                 bases.readable.push((key, manifest))
@@ -916,7 +922,12 @@ async fn load_wal_descriptors(
     // bytes that will not parse.
     let descriptors: Vec<Option<pb::WalObject>> =
         futures::stream::iter(keys.into_iter().map(|key| async move {
-            let bytes = store.get_bytes(&key).await?;
+            // Gone since the listing: reclaimed in between, which only takes
+            // history no retained base reaches. Dropped like an undecodable
+            // one, and for the same reason it is safe.
+            let Some(bytes) = store.get_listed(&key).await? else {
+                return Ok(None);
+            };
             let descriptor = match pb::WalObject::decode(bytes) {
                 Ok(descriptor) => descriptor,
                 Err(error) => {
@@ -1405,7 +1416,10 @@ pub async fn inspect(store: &ArchiveStore) -> Result<Vec<RecoveryWindow>, Archiv
             }
             // Advisory output: one unreadable descriptor must not cost the
             // operator the report of every window that is fine.
-            let object = match pb::WalObject::decode(store.get_bytes(&key).await?) {
+            let Some(bytes) = store.get_listed(&key).await? else {
+                continue;
+            };
+            let object = match pb::WalObject::decode(bytes) {
                 Ok(object) => object,
                 Err(error) => {
                     skipping(&format!("{key}: {error}"));
@@ -1598,7 +1612,11 @@ mod tests {
     }
 
     use super::*;
+    use futures::StreamExt;
+    use object_store::path::Path as ObjectPath;
+    use object_store::ObjectStore;
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     /// A manifest from a writer this build does not know, written straight
     /// into the archive beside a good one.
@@ -1680,6 +1698,175 @@ mod tests {
             "the only descriptor was unreadable, so the history is empty rather than an error"
         );
         // And the advisory listing still reports the window it can see.
+        assert_eq!(inspect(&store).await.unwrap().len(), 1);
+    }
+
+    /// A store whose listings also name objects that are gone: the listing a
+    /// restore takes just before a reclamation pass deletes from it.
+    ///
+    /// Written out by hand rather than with `async_trait`, which this crate
+    /// does not depend on: a dev-dependency changes the workspace manifest
+    /// that Bazel's crate universe reads, and this needs none.
+    #[derive(Debug)]
+    struct ListsTheReclaimed {
+        inner: Arc<dyn ObjectStore>,
+        reclaimed: Vec<object_store::ObjectMeta>,
+    }
+
+    impl std::fmt::Display for ListsTheReclaimed {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "ListsTheReclaimed({})", self.inner)
+        }
+    }
+
+    type Boxed<'a, T> =
+        std::pin::Pin<Box<dyn std::future::Future<Output = object_store::Result<T>> + Send + 'a>>;
+
+    impl ObjectStore for ListsTheReclaimed {
+        fn put_opts<'a, 'b, 'c>(
+            &'a self,
+            location: &'b ObjectPath,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> Boxed<'c, object_store::PutResult>
+        where
+            'a: 'c,
+            'b: 'c,
+            Self: 'c,
+        {
+            self.inner.put_opts(location, payload, opts)
+        }
+
+        fn put_multipart_opts<'a, 'b, 'c>(
+            &'a self,
+            location: &'b ObjectPath,
+            opts: object_store::PutMultipartOptions,
+        ) -> Boxed<'c, Box<dyn object_store::MultipartUpload>>
+        where
+            'a: 'c,
+            'b: 'c,
+            Self: 'c,
+        {
+            self.inner.put_multipart_opts(location, opts)
+        }
+
+        fn get_opts<'a, 'b, 'c>(
+            &'a self,
+            location: &'b ObjectPath,
+            options: object_store::GetOptions,
+        ) -> Boxed<'c, object_store::GetResult>
+        where
+            'a: 'c,
+            'b: 'c,
+            Self: 'c,
+        {
+            self.inner.get_opts(location, options)
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<ObjectPath>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectPath>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            let reclaimed: Vec<_> = self
+                .reclaimed
+                .iter()
+                .filter(|meta| prefix.is_none_or(|p| meta.location.prefix_matches(p)))
+                .cloned()
+                .map(Ok)
+                .collect();
+            self.inner
+                .list(prefix)
+                .chain(futures::stream::iter(reclaimed))
+                .boxed()
+        }
+
+        fn list_with_delimiter<'a, 'b, 'c>(
+            &'a self,
+            prefix: Option<&'b ObjectPath>,
+        ) -> Boxed<'c, object_store::ListResult>
+        where
+            'a: 'c,
+            'b: 'c,
+            Self: 'c,
+        {
+            self.inner.list_with_delimiter(prefix)
+        }
+
+        fn copy_opts<'a, 'b, 'c, 'd>(
+            &'a self,
+            from: &'b ObjectPath,
+            to: &'c ObjectPath,
+            options: object_store::CopyOptions,
+        ) -> Boxed<'d, ()>
+        where
+            'a: 'd,
+            'b: 'd,
+            'c: 'd,
+            Self: 'd,
+        {
+            self.inner.copy_opts(from, to, options)
+        }
+    }
+
+    /// A restore reads an archive whose sidecar is still reclaiming from it,
+    /// so a manifest or WAL descriptor it listed can be gone by its GET. Found
+    /// by `e2e/filesystems/archive_soak.py`: a restore drill failed on a
+    /// descriptor from history far below the base it had chosen. A reclaimed
+    /// object is no recovery point and none a retained base reaches, so the
+    /// restore and the inspection go on without it.
+    #[tokio::test]
+    async fn objects_reclaimed_after_the_listing_do_not_fail_a_restore() {
+        use object_store::ObjectStoreExt;
+        let dir = tempfile::tempdir().unwrap();
+        crate::fixture::archive(dir.path(), &[]);
+        let local: Arc<dyn ObjectStore> =
+            Arc::new(object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap());
+        // Write a base manifest and a WAL descriptor, note what a listing
+        // would say of them, then delete both, as a pass between the listing
+        // and the GET does.
+        let manifest_key = unreadable_base(dir.path(), 2);
+        let wal_key = format!(
+            "db/{}/term/0000000000/wal/0000/{:020}-{:020}.wal.pb",
+            crate::fixture::HEX,
+            1,
+            2
+        );
+        crate::fixture::write(dir.path(), &wal_key, &[0x00]);
+        let mut reclaimed = Vec::new();
+        for key in [&manifest_key, &wal_key] {
+            let path = ObjectPath::from(key.as_str());
+            reclaimed.push(local.head(&path).await.unwrap());
+            local.delete(&path).await.unwrap();
+        }
+        let store = ArchiveStore::new(
+            Arc::new(ListsTheReclaimed {
+                inner: local,
+                reclaimed,
+            }),
+            ObjectPath::ROOT,
+        );
+        let state = store.load_state().await.unwrap().unwrap();
+
+        // A target by version lists every base; the tip reads the state's.
+        let (key, _) = load_base(&store, &state, RecoveryTarget::Version(u64::MAX))
+            .await
+            .unwrap();
+        assert_eq!(key, state.latest_base_manifest);
+        let (_, manifest) = load_base(&store, &state, RecoveryTarget::Tip)
+            .await
+            .unwrap();
+        assert!(load_wal_descriptors(&store, &manifest)
+            .await
+            .unwrap()
+            .is_empty());
         assert_eq!(inspect(&store).await.unwrap().len(), 1);
     }
 

@@ -285,6 +285,18 @@ action = "allow"
 The shard count is creation-only. Once a directory has a manifest, its
 persisted routing map wins over configuration.
 
+Note that the default ports, 50051 and 50052, lie inside Linux's default
+ephemeral port range, 32768 to 60999. An outbound connection from the same host,
+such as an archive sidecar's to its object store, can be given one of them as
+its local port. If the daemon restarts while that connection is open, its bind
+fails with "Address already in use". Reserve the ports the daemon listens on so
+that the kernel never hands them out:
+
+```console
+echo 'net.ipv4.ip_local_reserved_ports = 50051,50052' > /etc/sysctl.d/90-yesno.conf
+sysctl --system
+```
+
 `db.shard_key_mask` chooses which bits of a key pick its shard, and is
 creation-only for the same reason. Keys that agree on the masked bits share a
 shard, so a write batch touching only such keys commits on one shard instead of

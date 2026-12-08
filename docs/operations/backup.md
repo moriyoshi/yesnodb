@@ -165,9 +165,9 @@ observed. For each batch the sidecar writes the WAL object, atomically advances
 remote and local Protobuf state, and only then ACKs the LSN. That ACK is also
 the leader's retention floor. If forced retention moves past an offline
 sidecar, it automatically takes a new base before resuming. Ordinary checkpoint
-events do not take a new base, because doing so would discard older recovery
-coverage. A leadership-term advance clears the old timeline and takes a new
-base when the sidecar restarts. Configure the object store to expire abandoned
+events do not take a new base unless `--base-interval` is set (see
+[Retention and reclamation](#retention-and-reclamation)). A leadership-term
+advance clears the old timeline and takes a new base when the sidecar restarts. Configure the object store to expire abandoned
 multipart uploads, because process or host failure can prevent an in-progress
 upload from being explicitly aborted.
 An abrupt sidecar exit does not orphan a snapshot indefinitely: it renews the
@@ -238,6 +238,28 @@ default. It does not switch the pass off: see the survey below.
 `--retention-min-bases` (default 2) keeps that many newest bases regardless, so
 a database quiet for longer than its window still has a root.
 `--retention-interval-secs` (default 3600) sets the interval for both.
+
+**Set `--base-interval` whenever you set a window.** Without it, a sidecar takes
+a new base only when the archive has to re-root: on first activation, under a
+new leadership term, or when the leader no longer holds the WAL the archive
+needs. A sidecar that keeps running therefore keeps one base and every WAL
+object written since. All of it is reachable from that base, so no window
+reclaims any of it, and a restore to the present replays all of it. The sidecar
+logs a warning at start when a window is set without an interval.
+
+```console
+yesno-archive ... --retention-window 7d --base-interval 1d
+```
+
+With an interval, the sidecar roots a new base at the first completed
+checkpoint after the newest base has grown that old. The age is measured from
+when this sidecar published the base, or, for a base it found at start, from
+that base's checkpoint time. Choose an interval below the window, so the window
+always holds a newer base than the one it lets go. The archive then holds about
+one base per interval within the window plus the one just below it, and the
+WAL after that one. Each new base costs only the pieces that changed since the
+last one. A database that checkpoints rarely gets a base at most once per
+checkpoint, whatever the interval says.
 
 A pass never deletes the active base, a base whose commit time is unknown
 (published before commit times were recorded, so it cannot be placed in the

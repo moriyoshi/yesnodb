@@ -26,6 +26,7 @@ docker run --rm \
     e2e/filesystems/lvm.py \
     e2e/filesystems/lvm_propagation.py \
     e2e/filesystems/archive_reclaim.py \
+    e2e/filesystems/archive_soak.py \
     e2e/filesystems/power_loss.py \
     e2e/filesystems/soak.py \
     e2e/filesystems/device_cache.py \

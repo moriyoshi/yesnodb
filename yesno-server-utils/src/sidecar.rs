@@ -211,6 +211,20 @@ pub struct ArchiveOptions {
     #[arg(long, default_value_t = 3600)]
     retention_interval_secs: u64,
 
+    /// Root a new base generation at the first completed checkpoint after the
+    /// newest base has grown this old. Accepts 7d, 72h, 90m or 3600s.
+    ///
+    /// Without it a new base is taken only when the archive has to re-root:
+    /// on first activation, under a new leadership term, or when the leader no
+    /// longer holds the WAL the archive needs. A sidecar that keeps running
+    /// therefore keeps one base and every WAL object written since, which
+    /// `--retention-window` can never reclaim, since all of it is reachable
+    /// from the only root, and which a restore to the present must replay.
+    /// Set it below the retention window, so the window always holds a
+    /// newer base than the one it can let go.
+    #[arg(long, value_name = "DURATION")]
+    base_interval: Option<String>,
+
     /// Serve `/metrics` and `/healthz` on this address.
     ///
     /// Reclamation decides what an archive destroys, and the unrecognized-key
@@ -251,7 +265,10 @@ pub(crate) fn parse_duration_micros(text: &str) -> Result<u64, ArchiveError> {
         .parse()
         .map_err(|_| format!("'{text}' is not a whole number of {unit}"))?;
     if value == 0 {
-        return Err("a retention window of zero would keep nothing restorable".into());
+        return Err(format!(
+            "'{text}' is zero: a retention window of zero would keep nothing restorable, and a base interval of zero would take a base at every checkpoint"
+        )
+        .into());
     }
     value
         .checked_mul(scale)
@@ -317,6 +334,15 @@ struct Runtime {
     base_request: Arc<Mutex<Option<BaseRequest>>>,
     /// Shared with the retention loop. See [`CaptureGate`].
     gate: Arc<CaptureGate>,
+    /// `--base-interval` in microseconds, when set.
+    base_interval_micros: Option<u64>,
+    /// When the newest base was published, in microseconds since the epoch:
+    /// the wall clock at publication for a base this process published, and
+    /// the manifest's checkpoint time for one it found at start, zero when
+    /// that predates the stamp. Not the checkpoint time throughout: that is
+    /// the last commit's time, which a quiet database does not move, and
+    /// every base of one would be due again at the next checkpoint.
+    base_time_micros: Arc<std::sync::Mutex<u64>>,
 }
 
 impl ArchiveOptions {
@@ -362,8 +388,22 @@ impl ArchiveOptions {
             retention_window: None,
             retention_min_bases: 2,
             retention_interval_secs: 3_600,
+            base_interval: None,
             metrics_addr: None,
         }
+    }
+
+    /// Root a new base on an interval, for the E2E harness.
+    pub fn with_base_interval(mut self, interval: String) -> Self {
+        self.base_interval = Some(interval);
+        self
+    }
+
+    fn base_interval_micros(&self) -> Result<Option<u64>, ArchiveError> {
+        self.base_interval
+            .as_deref()
+            .map(parse_duration_micros)
+            .transpose()
     }
 
     /// Serve the sidecar's Prometheus surface, for the E2E harness.
@@ -405,6 +445,7 @@ impl ArchiveOptions {
         // unparseable window means reclamation silently never runs, and the
         // operator finds out when the bucket fills.
         self.retention()?;
+        self.base_interval_micros()?;
         if self.retention_interval_secs == 0 {
             return Err("--retention-interval-secs must be at least 1".into());
         }
@@ -965,6 +1006,7 @@ async fn publish_captured_base(
         state.event_sequence = state.event_sequence.max(sequence);
         state.base_generation = archive_generation;
         state.latest_base_manifest = manifest_key;
+        *runtime.base_time_micros.lock().unwrap() = now_micros();
         runtime
             .store
             .publish_state(&runtime.local_state, &state)
@@ -1278,10 +1320,25 @@ async fn event_loop(runtime: Runtime) -> Result<(), ArchiveError> {
                     );
                     let needs_initial_base =
                         runtime.state.lock().await.latest_base_manifest.is_empty();
-                    if completed_checkpoint && needs_initial_base {
+                    let periodic_base_due = completed_checkpoint
+                        && !needs_initial_base
+                        && runtime.base_interval_micros.is_some_and(|interval| {
+                            base_due(
+                                *runtime.base_time_micros.lock().unwrap(),
+                                interval,
+                                now_micros(),
+                            )
+                        });
+                    if completed_checkpoint && (needs_initial_base || periodic_base_due) {
                         // Do not durably advance past the trigger before the
                         // base it requested is published. A crash in between
                         // must replay this event and try the capture again.
+                        if periodic_base_due {
+                            tracing::info!(
+                                sequence,
+                                "the newest base is older than --base-interval; rooting a new one"
+                            );
+                        }
                         request_base(&runtime, Some(sequence), false).await;
                         return std::future::pending::<Result<(), ArchiveError>>().await;
                     }
@@ -1530,6 +1587,16 @@ where
     let lease_ttl = cli.writer_lease_ttl_secs;
     let retention = cli.retention()?;
     let retention_interval = cli.retention_interval_secs;
+    let base_interval_micros = cli.base_interval_micros()?;
+    if retention.is_some() && base_interval_micros.is_none() {
+        // Not refused: a restart re-roots the archive whenever the leader no
+        // longer holds the WAL from the base on, which after a checkpoint it
+        // usually does not. But a sidecar that keeps running is never re-rooted.
+        tracing::warn!(
+            "--retention-window is set without --base-interval: while this sidecar runs it keeps one base, \
+             and every WAL object after it stays reachable and is never reclaimed"
+        );
+    }
     tokio::fs::create_dir_all(&cli.work_dir)
         .await
         .map_err(|e| ctx("create the archive work directory", &cli.work_dir, e))?;
@@ -1592,6 +1659,7 @@ where
 
     let local_state = cli.work_dir.join("state.pb");
     store.claim_state(&local_state, &mut state).await?;
+    let base_time_micros = base_time(&store, &state.latest_base_manifest).await?;
     let runtime = Runtime {
         channel: channel.clone(),
         store,
@@ -1607,6 +1675,8 @@ where
         rebootstrap: Arc::new(Notify::new()),
         base_request: Arc::new(Mutex::new(None)),
         gate: Arc::new(CaptureGate::default()),
+        base_interval_micros,
+        base_time_micros: Arc::new(std::sync::Mutex::new(base_time_micros)),
     };
     if resume_rebase {
         // A new leadership term is a distinct WAL history. Re-root it
@@ -1708,12 +1778,51 @@ where
     outcome.and(release)
 }
 
+/// Whether a base checkpointed at `base_time` is `interval` old at `now`, all
+/// in microseconds. A base with no time predates the stamp, so its age cannot
+/// be known and a new one is due: the new one will carry a time.
+fn base_due(base_time: u64, interval: u64, now: u64) -> bool {
+    base_time == 0 || now.saturating_sub(base_time) >= interval
+}
+
+fn now_micros() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_micros()).unwrap_or(u64::MAX)
+        })
+}
+
+/// The checkpoint time of the base `key` names, or zero when there is none.
+async fn base_time(store: &ArchiveStore, key: &str) -> Result<u64, ArchiveError> {
+    if key.is_empty() {
+        return Ok(0);
+    }
+    let manifest = BaseManifest::decode(store.get_bytes(key).await?)
+        .map_err(|error| -> ArchiveError { format!("{key}: {error}").into() })?;
+    Ok(manifest.checkpoint_time)
+}
+
 fn rebase_required_on_start(state: &archive_pb::ArchiveState, term_advanced: bool) -> bool {
     term_advanced || (state.latest_base_manifest.is_empty() && state.base_generation > 0)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_base_is_due_once_it_is_as_old_as_the_interval() {
+        use super::base_due;
+        const HOUR: u64 = 3_600_000_000;
+        let base = 100 * HOUR;
+        assert!(!base_due(base, 24 * HOUR, base));
+        assert!(!base_due(base, 24 * HOUR, base + 24 * HOUR - 1));
+        assert!(base_due(base, 24 * HOUR, base + 24 * HOUR));
+        // A clock that stepped back is not an old base.
+        assert!(!base_due(base, 24 * HOUR, base - HOUR));
+        // An unstamped base has no age to compare, and the next one will.
+        assert!(base_due(0, 24 * HOUR, base));
+    }
+
     /// The premise the rebootstrap arm's spurious-wakeup tolerance rests on.
     ///
     /// `Notify::notify_one` stores a **permit** when nothing is awaiting, so a

@@ -339,6 +339,26 @@ impl ArchiveStore {
         Ok(self.inner.get(&self.path(key)).await?.bytes().await?)
     }
 
+    /// An object a listing named, or `None` when it has gone since.
+    ///
+    /// A live archive's reclamation pass deletes while a restore or an
+    /// inspection walks it, so a key listed a moment ago can be gone by its
+    /// GET. That is the object having been reclaimed, which is a fact about the
+    /// archive and not a failure to read it. The caller decides what a missing
+    /// object means; any other error is still an error.
+    pub(crate) async fn get_listed(&self, key: &str) -> Result<Option<Bytes>, ArchiveError> {
+        let result = match self.inner.get(&self.path(key)).await {
+            Ok(result) => result,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        match result.bytes().await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub(crate) async fn put_immutable(
         &self,
         key: &str,

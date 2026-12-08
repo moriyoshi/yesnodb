@@ -51,6 +51,9 @@ pub const OWNS: &[&str] = &[
     "fs_archive_swept",
     "fs_archive_windows",
     "fs_archive_fence",
+    "fs_archive_restore_node",
+    "fs_archive_bases",
+    "fs_wal_end",
     "fs_crash_server",
     "fs_restart_server",
     "fs_writer_start",
@@ -1264,14 +1267,17 @@ fn s3_environment(port: u16) -> String {
 /// scenario waits seconds for a sweep rather than the hourly default.
 const RETENTION_INTERVAL_SECS: u64 = 2;
 
-fn archive_service(port: u16, retention_secs: usize) -> String {
-    let retention = if retention_secs == 0 {
+fn archive_service(port: u16, retention_secs: usize, base_interval_secs: usize) -> String {
+    let mut retention = if retention_secs == 0 {
         String::new()
     } else {
         format!(
             " --retention-window {retention_secs}s --retention-min-bases 1 --retention-interval-secs {RETENTION_INTERVAL_SECS}"
         )
     };
+    if base_interval_secs != 0 {
+        retention.push_str(&format!(" --base-interval {base_interval_secs}s"));
+    }
     format!(
         r#"[Unit]
 Description=yesno E2E archive sidecar
@@ -1573,6 +1579,20 @@ impl FilesystemState {
             ),
         };
         self.vm_mut()?.command(&setup)?;
+        // The listeners' ports lie inside Linux's default ephemeral range,
+        // 32768-60999, so an outbound connection -- the sidecar's to S3, a CLI
+        // call -- can hold one as its local port when a daemon restarts, and
+        // the bind fails with "Address already in use". A restore drill hit it
+        // on node 1's control port. Reserving them is the remedy a deployment
+        // uses too. In `sysctl.d` as well, because a power cut reboots.
+        let ports: Vec<String> = NODE_GUEST_PORTS
+            .iter()
+            .flat_map(|(flight, control)| [flight.to_string(), control.to_string()])
+            .collect();
+        self.vm_mut()?.command(&format!(
+            "printf 'net.ipv4.ip_local_reserved_ports = {ports}\\n' > /etc/sysctl.d/90-yesno-ports.conf && sysctl -q -w net.ipv4.ip_local_reserved_ports={ports}",
+            ports = ports.join(",")
+        ))?;
         // The daemon owns its runtime and journal directories because it can
         // no longer create them under a root-owned /var/lib.
         self.vm_mut()?.command(&format!(
@@ -2194,7 +2214,12 @@ impl FilesystemState {
             .collect()
     }
 
-    fn start_archive(&mut self, root: &Path, retention_secs: usize) -> Result<(), String> {
+    fn start_archive(
+        &mut self,
+        root: &Path,
+        retention_secs: usize,
+        base_interval_secs: usize,
+    ) -> Result<(), String> {
         if self.archive_running {
             return Err("yesno-archive is already running".into());
         }
@@ -2203,7 +2228,7 @@ impl FilesystemState {
             self.s3 = Some(S3Fixture::start(root, backend)?);
         }
         let port = self.s3.as_ref().expect("S3 fixture was installed").port;
-        let service = shell_quote(&archive_service(port, retention_secs));
+        let service = shell_quote(&archive_service(port, retention_secs, base_interval_secs));
         self.vm_mut()?.command(&format!(
             "install -d -m 0755 /var/lib/yesno-archive && printf %s {service} > /etc/systemd/system/yesno-archive-e2e.service && systemctl daemon-reload && systemctl reset-failed yesno-archive-e2e.service >/dev/null 2>&1 || true"
         ))?;
@@ -2361,6 +2386,31 @@ impl FilesystemState {
         }
     }
 
+    /// Wait until the archive holds at most `most` base manifests, counted
+    /// through the S3 endpoint, and return the count. The proof that
+    /// reclamation converges on what the window keeps; a timeout prints the
+    /// sidecar's journal, which says what each pass did.
+    fn wait_bases(&mut self, most: usize, timeout: Duration) -> Result<usize, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let count = self
+                .archive_objects()?
+                .iter()
+                .filter(|key| key.ends_with("/manifest.pb"))
+                .count();
+            if count <= most {
+                return Ok(count);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "the archive still holds {count} base manifests, expected at most {most}, after {timeout:?}\n{}",
+                    self.archive_diagnostics()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
     /// Replace the writer lease out from under the running sidecar with an
     /// unconditional PUT, which is how another writer's takeover looks to it:
     /// its stored version no longer matches, so its next conditional renewal
@@ -2407,6 +2457,72 @@ impl FilesystemState {
             }
         }
         Err("a racing renewal overwrote the replacement writer lease ten times".into())
+    }
+
+    /// Restore the archive's newest state into node `node`'s data directory
+    /// and start that node on it as a leader of its own, while node 0 and the
+    /// sidecar keep running: a restore drill, as an operator would run one on
+    /// a spare host, reading an archive that is still being written and
+    /// reclaimed. The node's previous directory and control journal are
+    /// emptied first, so each drill restores from nothing.
+    fn restore_archive_into_node(&mut self, node: usize) -> Result<RestoreStats, String> {
+        let node = Self::node_index(node)?;
+        if node == 0 {
+            return Err("node 0 is the archived database; restore into node 1".into());
+        }
+        let port = self
+            .s3
+            .as_ref()
+            .ok_or("Winterbaume has not been started")?
+            .port;
+        let backend = self.vm()?.backend;
+        let dir = node_data_dir(backend, node);
+        if self.nodes[node].is_some() {
+            self.stop_node(node)?;
+        }
+        self.vm_mut()?.command(&format!(
+            "rm -rf {dir} {journal} && install -d -m 0755 -o {DAEMON_USER} -g {DAEMON_USER} {journal}",
+            journal = NODE_LAYOUT[node].journal
+        ))?;
+        let output = self.vm_mut()?.command(&format!(
+            "{} yesnoctl restore --store s3://{S3_BUCKET}/{S3_PREFIX} --target {dir}",
+            s3_environment(port)
+        ))?;
+        let stats = parse_restore_stats(&output)?;
+        self.vm_mut()?
+            .command(&format!("chown -R {DAEMON_USER}:{DAEMON_USER} {dir}"))?;
+        self.configure_node(node, NodeRole::Leader)?;
+        self.start_node(node)?;
+        Ok(stats)
+    }
+
+    /// The sum over shards of node `node`'s WAL end, from the replication
+    /// status: what an archive that holds every commit has as its cursor total.
+    fn wal_end(&mut self, node: usize) -> Result<u64, String> {
+        use yesno_server::replication::pb::replication_client::ReplicationClient;
+        let endpoint = self.node_endpoint(Self::node_index(node)?)?;
+        let status = self
+            .runtime()?
+            .block_on(async {
+                let channel = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    Channel::from_shared(endpoint)?.connect(),
+                )
+                .await
+                .map_err(|_| "connection attempt timed out")??;
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                    ReplicationClient::new(channel)
+                        .status(yesno_server::replication::pb::StatusRequest::default())
+                        .await?
+                        .into_inner(),
+                )
+            })
+            .map_err(|error| error.to_string())?;
+        status
+            .end_lsn
+            .iter()
+            .try_fold(0_u64, |total, end| total.checked_add(*end))
+            .ok_or_else(|| "the WAL end overflowed".to_owned())
     }
 
     /// The recovery windows the archive offers, read by the shipped
@@ -3038,9 +3154,11 @@ impl World {
             }
             "fs_archive_start" => {
                 a.exact(0)?;
-                let retention_secs = a.kw_usize("retention_secs", 0)?;
+                a.kw_allowed(&["retention_secs", "base_interval_secs"])?;
+                let retention_secs = a.kw_usize_min("retention_secs", 0, 1)?;
+                let base_interval_secs = a.kw_usize_min("base_interval_secs", 0, 1)?;
                 self.filesystems
-                    .start_archive(&self.root, retention_secs)
+                    .start_archive(&self.root, retention_secs, base_interval_secs)
                     .map_err(|error| fs_err(verb, error))?;
                 Ok(MontyObject::String("winterbaume".to_owned()))
             }
@@ -3100,6 +3218,34 @@ impl World {
                 self.filesystems
                     .archive_windows()
                     .map(MontyObject::List)
+                    .map_err(|error| fs_err(verb, error))
+            }
+            "fs_archive_restore_node" => {
+                a.exact(1)?;
+                a.no_kwargs()?;
+                let node = a.usize_at(0)?;
+                self.filesystems
+                    .restore_archive_into_node(node)
+                    .map(restore_stats_object)
+                    .map_err(|error| fs_err(verb, error))
+            }
+            "fs_archive_bases" => {
+                a.exact(2)?;
+                a.no_kwargs()?;
+                let most = a.usize_at(0)?;
+                let timeout = Duration::from_millis(a.u64(1)?);
+                self.filesystems
+                    .wait_bases(most, timeout)
+                    .map(|count| int_obj(count as u64))
+                    .map_err(|error| fs_err(verb, error))
+            }
+            "fs_wal_end" => {
+                a.exact(0)?;
+                a.kw_allowed(&["node"])?;
+                let node = a.kw_usize_min("node", 0, 0)?;
+                self.filesystems
+                    .wal_end(node)
+                    .map(int_obj)
                     .map_err(|error| fs_err(verb, error))
             }
             "fs_archive_fence" => {
