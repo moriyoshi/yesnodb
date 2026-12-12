@@ -56,9 +56,19 @@
 //!
 //! Nothing is deleted until the retained set has been computed from a complete
 //! listing, the writer lease has been renewed, and `state.pb` has been re-read
-//! and found unchanged. That last check is what stops a pass that began
-//! before a rebase from deleting the root the rebase just published — the lease
-//! fences a *different writer*, not this writer's own stale plan.
+//! and found to root the archive as it did when the plan began. That last
+//! check is what stops a pass that began before a rebase from deleting the
+//! root the rebase just published — the lease fences a *different writer*, not
+//! this writer's own stale plan.
+//!
+//! "Roots it as it did" is not "unchanged". The archiver publishes `state.pb`
+//! for every WAL object and every control-plane event, so on a database taking
+//! writes it changes several times a second, and a pass that demanded it be
+//! byte-identical was abandoned whenever one of those landed between its two
+//! reads. Advancing a cursor only appends WAL above everything the listing
+//! holds, and the plan deletes only from the listing, so forward progress
+//! cannot make it wrong. A new base, a new term, another writer, or a cursor
+//! that moved anywhere but forward can, and each of those still ends the pass.
 //!
 //! # The other thing a complete listing is good for
 //!
@@ -866,12 +876,42 @@ pub async fn plan_for(
     planned(&state, survey, policy)
 }
 
+/// Whether `current` roots the archive as `planned` did, so that a plan made
+/// from `planned` may still delete. See *Ordering* in the module comment.
+///
+/// Everything that names a recovery point or a writer must be equal. Each WAL
+/// cursor may only have stayed put, with the same chain tip, or advanced: a
+/// cursor that went back, or one that stayed and changed its tip, means the
+/// history under it was rewritten, which only a rebase does.
+fn roots_as_planned(planned: &pb::ArchiveState, current: &pb::ArchiveState) -> bool {
+    let identity = |s: &pb::ArchiveState| {
+        (
+            s.schema_version,
+            s.database_uuid.clone(),
+            s.latest_base_manifest.clone(),
+            s.term,
+            s.base_generation,
+            s.writer_id.clone(),
+        )
+    };
+    identity(planned) == identity(current)
+        && planned.wal_cursors.len() == current.wal_cursors.len()
+        && planned.wal_cursors.iter().all(|before| {
+            current.wal_cursors.iter().any(|now| {
+                now.shard == before.shard
+                    && (now.archived_lsn > before.archived_lsn
+                        || (now.archived_lsn == before.archived_lsn
+                            && now.history_fingerprint == before.history_fingerprint))
+            })
+        })
+}
+
 /// Run one reclamation pass.
 ///
 /// The caller must hold the archive writer lease and must have renewed it. The
 /// active `state.pb` is re-read immediately before the first delete and the pass
-/// is abandoned if it moved, because the lease fences another *writer* and this
-/// check fences this writer's own stale plan.
+/// is abandoned if it was re-rooted ( `roots_as_planned` ), because the lease
+/// fences another *writer* and this check fences this writer's own stale plan.
 pub async fn collect(
     store: &ArchiveStore,
     policy: RetentionPolicy,
@@ -884,8 +924,8 @@ pub async fn collect(
     }
 
     let current = store.load_state().await?.ok_or("archive has no state.pb")?;
-    if current != state {
-        return Err("archive state changed while reclamation was planning; retry".into());
+    if !roots_as_planned(&state, &current) {
+        return Err("archive was re-rooted while reclamation was planning; retry".into());
     }
 
     // Every reference is removed before the thing it refers to: WAL
@@ -1461,6 +1501,142 @@ mod tests {
             blind.unreadable_bases[0].contains("schema"),
             "the reason has to travel with the key: {blind:?}"
         );
+    }
+
+    /// The archive as `crate::fixture::archive` leaves it, with one WAL object
+    /// at or below the only base's cursor, so a pass has exactly that to
+    /// delete; and a store that writes `during` over `state.pb` each time the
+    /// pass reads a base manifest, between its two reads of the state.
+    async fn a_pass_racing(
+        dir: &std::path::Path,
+        during: impl FnOnce(&mut pb::ArchiveState),
+    ) -> (String, Result<GcPlan, ArchiveError>) {
+        use object_store::path::Path as ObjectPath;
+        let hex = crate::fixture::HEX;
+        crate::fixture::archive(dir, &[]);
+        let wal = format!("db/{hex}/term/0000000000/wal/0000/{:020}-{:020}.wal", 0, 0);
+        crate::fixture::write(dir, &wal, b"spent");
+        let local: std::sync::Arc<dyn object_store::ObjectStore> = std::sync::Arc::new(
+            object_store::local::LocalFileSystem::new_with_prefix(dir).unwrap(),
+        );
+        let mut next = ArchiveStore::new(local.clone(), ObjectPath::ROOT)
+            .load_state()
+            .await
+            .unwrap()
+            .unwrap();
+        during(&mut next);
+        let store = ArchiveStore::new(
+            std::sync::Arc::new(crate::fixture::Interposed {
+                inner: local,
+                also_listed: Vec::new(),
+                before_get: Some((
+                    "/manifest.pb".into(),
+                    ObjectPath::from(STATE_OBJECT),
+                    next.encode_to_vec(),
+                )),
+            }),
+            ObjectPath::ROOT,
+        );
+        let policy = RetentionPolicy {
+            window_micros: 0,
+            min_bases: 1,
+        };
+        (wal, collect(&store, policy).await)
+    }
+
+    /// The archiver publishes `state.pb` for every WAL object it uploads, so a
+    /// pass on a database taking writes reads a different state at its end
+    /// than at its start. Found by `e2e/filesystems/archive_soak.py`, where
+    /// passes were abandoned as "archive state changed" and reclamation fell
+    /// behind the window. A cursor that only advanced appends WAL above
+    /// everything the plan listed, so the pass deletes.
+    #[tokio::test]
+    async fn a_pass_deletes_while_the_archiver_advances_its_cursors() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wal, outcome) = a_pass_racing(dir.path(), |state| {
+            state.event_sequence += 1;
+            state.wal_cursors[0].archived_lsn += 48;
+            state.wal_cursors[0].history_fingerprint = vec![0x5a; 32];
+        })
+        .await;
+        let plan = outcome.unwrap();
+        assert_eq!(plan.delete, vec![wal.clone()], "{plan:?}");
+        assert!(!dir.path().join(&wal).exists(), "planned but not deleted");
+    }
+
+    /// And the check still does what it is there for: a rebase published
+    /// while the pass planned ends it before anything is deleted.
+    #[tokio::test]
+    async fn a_pass_is_abandoned_when_a_base_is_published_under_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wal, outcome) = a_pass_racing(dir.path(), |state| {
+            state.base_generation += 1;
+            state.latest_base_manifest = state
+                .latest_base_manifest
+                .replace(&format!("{:020}", 1), &format!("{:020}", 2));
+        })
+        .await;
+        let error = outcome.unwrap_err().to_string();
+        assert!(error.contains("re-rooted"), "{error}");
+        assert!(dir.path().join(&wal).exists(), "deleted under a new root");
+    }
+
+    /// Every field that names a recovery point or a writer, and every way a
+    /// cursor can move other than forward, refuses; forward progress and new
+    /// events do not.
+    #[test]
+    fn only_forward_progress_keeps_a_plan() {
+        let planned = pb::ArchiveState {
+            schema_version: crate::archive::SCHEMA_VERSION,
+            database_uuid: vec![0xaa; 16],
+            event_sequence: 7,
+            latest_base_manifest: "db/aa/term/0000000001/base/00000000000000000003/manifest.pb"
+                .into(),
+            wal_cursors: vec![
+                pb::WalCursor {
+                    shard: 0,
+                    archived_lsn: 100,
+                    history_fingerprint: vec![1; 32],
+                },
+                pb::WalCursor {
+                    shard: 1,
+                    archived_lsn: 200,
+                    history_fingerprint: vec![2; 32],
+                },
+            ],
+            term: 1,
+            base_generation: 3,
+            writer_id: vec![9; 16],
+        };
+        let with = |change: &dyn Fn(&mut pb::ArchiveState)| {
+            let mut current = planned.clone();
+            change(&mut current);
+            roots_as_planned(&planned, &current)
+        };
+
+        assert!(with(&|_| {}));
+        assert!(with(&|s| s.event_sequence += 5));
+        assert!(with(&|s| {
+            s.wal_cursors[1].archived_lsn += 1;
+            s.wal_cursors[1].history_fingerprint = vec![3; 32];
+        }));
+        assert!(with(&|s| s.wal_cursors.reverse()), "order is not meaning");
+
+        assert!(!with(&|s| s.latest_base_manifest.push('x')));
+        assert!(!with(&|s| s.base_generation += 1));
+        assert!(!with(&|s| s.term += 1));
+        assert!(!with(&|s| s.writer_id = vec![8; 16]));
+        assert!(!with(&|s| s.database_uuid = vec![0xbb; 16]));
+        assert!(!with(&|s| s.schema_version += 1));
+        assert!(!with(&|s| s.wal_cursors[0].archived_lsn -= 1), "went back");
+        assert!(
+            !with(&|s| s.wal_cursors[0].history_fingerprint = vec![4; 32]),
+            "the same position with a different history is a rewrite"
+        );
+        assert!(!with(&|s| {
+            s.wal_cursors.pop();
+        }));
+        assert!(!with(&|s| s.wal_cursors[1].shard = 2));
     }
 
     /// The preview over a real store: it reports, and it deletes nothing.

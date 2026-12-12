@@ -10,8 +10,12 @@
 //! history anchor has to match the contents it commits to.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use futures::StreamExt;
+use object_store::path::Path as ObjectPath;
+use object_store::ObjectStore;
 use prost::Message;
 
 use crate::archive::{pb, SCHEMA_VERSION, STATE_OBJECT};
@@ -84,5 +88,137 @@ pub(crate) fn archive(root: &Path, junk: &[&str]) {
     write(root, &file_key, b"x");
     for key in junk {
         write(root, key, b"who put this here");
+    }
+}
+
+/// A store that does to a caller what a concurrent writer would, at a point
+/// the caller cannot otherwise reach: between taking a listing and reading
+/// what it named.
+///
+/// - `also_listed` is appended to every listing, as if those objects were
+///   deleted after the listing was taken: what a restore sees when a
+///   reclamation pass deletes behind it.
+/// - `before_get`, as `( suffix, key, bytes )`, writes `bytes` at `key` before
+///   any GET of a location ending in `suffix`: what a reclamation pass sees
+///   when the archiver publishes while it reads the manifests.
+///
+/// Written out by hand rather than with `async_trait`, which this crate does
+/// not depend on: a dev-dependency changes the workspace manifest that
+/// Bazel's crate universe reads, and this needs none.
+#[derive(Debug)]
+pub(crate) struct Interposed {
+    pub(crate) inner: Arc<dyn ObjectStore>,
+    pub(crate) also_listed: Vec<object_store::ObjectMeta>,
+    pub(crate) before_get: Option<(String, ObjectPath, Vec<u8>)>,
+}
+
+impl std::fmt::Display for Interposed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Interposed({})", self.inner)
+    }
+}
+
+type Boxed<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = object_store::Result<T>> + Send + 'a>>;
+
+impl ObjectStore for Interposed {
+    fn put_opts<'a, 'b, 'c>(
+        &'a self,
+        location: &'b ObjectPath,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> Boxed<'c, object_store::PutResult>
+    where
+        'a: 'c,
+        'b: 'c,
+        Self: 'c,
+    {
+        self.inner.put_opts(location, payload, opts)
+    }
+
+    fn put_multipart_opts<'a, 'b, 'c>(
+        &'a self,
+        location: &'b ObjectPath,
+        opts: object_store::PutMultipartOptions,
+    ) -> Boxed<'c, Box<dyn object_store::MultipartUpload>>
+    where
+        'a: 'c,
+        'b: 'c,
+        Self: 'c,
+    {
+        self.inner.put_multipart_opts(location, opts)
+    }
+
+    fn get_opts<'a, 'b, 'c>(
+        &'a self,
+        location: &'b ObjectPath,
+        options: object_store::GetOptions,
+    ) -> Boxed<'c, object_store::GetResult>
+    where
+        'a: 'c,
+        'b: 'c,
+        Self: 'c,
+    {
+        Box::pin(async move {
+            if let Some((suffix, key, bytes)) = &self.before_get {
+                if location.as_ref().ends_with(suffix.as_str()) {
+                    self.inner
+                        .put_opts(key, bytes.clone().into(), Default::default())
+                        .await?;
+                }
+            }
+            self.inner.get_opts(location, options).await
+        })
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<'static, object_store::Result<ObjectPath>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectPath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        let gone: Vec<_> = self
+            .also_listed
+            .iter()
+            .filter(|meta| prefix.is_none_or(|p| meta.location.prefix_matches(p)))
+            .cloned()
+            .map(Ok)
+            .collect();
+        self.inner
+            .list(prefix)
+            .chain(futures::stream::iter(gone))
+            .boxed()
+    }
+
+    fn list_with_delimiter<'a, 'b, 'c>(
+        &'a self,
+        prefix: Option<&'b ObjectPath>,
+    ) -> Boxed<'c, object_store::ListResult>
+    where
+        'a: 'c,
+        'b: 'c,
+        Self: 'c,
+    {
+        self.inner.list_with_delimiter(prefix)
+    }
+
+    fn copy_opts<'a, 'b, 'c, 'd>(
+        &'a self,
+        from: &'b ObjectPath,
+        to: &'c ObjectPath,
+        options: object_store::CopyOptions,
+    ) -> Boxed<'d, ()>
+    where
+        'a: 'd,
+        'b: 'd,
+        'c: 'd,
+        Self: 'd,
+    {
+        self.inner.copy_opts(from, to, options)
     }
 }

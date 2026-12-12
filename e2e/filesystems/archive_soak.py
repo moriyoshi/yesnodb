@@ -22,8 +22,10 @@
 #      sidecar keeps writing and reclaiming, starts and reads exactly the
 #      oracle as of the last acknowledged batch.
 #   3. New bases are rooted while the sidecar runs, and the first base is
-#      reclaimed. Once the writes stop, reclamation brings the archive down to
-#      one base, the newest, within KEEP_SECS plus a few passes: every other
+#      reclaimed while writes go on: the loop runs past CYCLES until it is,
+#      and fails at four times CYCLES. Once the writes stop, reclamation
+#      brings the archive down to one base, the newest, within KEEP_SECS
+#      plus a few passes: every other
 #      base falls below the window, and the newest stays as its root.
 #      Converging is the claim, not a count held at every instant: how many
 #      bases are on the store mid-run depends on how far the passes lag, and
@@ -85,7 +87,17 @@ assert len(first_manifests) == 1, first_manifests
 most_manifests = 0
 samples = []
 drills = 0
-for cycle in range(1, CYCLES + 1):
+first_gone = False
+cycle = 0
+# The set number of cycles, then on until the first base is reclaimed. How
+# many cycles that takes depends on how fast this host runs one: the first
+# base can go only once the window has passed the second, which is rooted
+# BASE_SECS after it, so a quick host reaches the end of the set before then.
+while cycle < CYCLES or not first_gone:
+    cycle += 1
+    assert cycle <= 4 * CYCLES, (
+        "the first base outlived " + str(cycle - 1) + " cycles of writes: " + first_manifests[0]
+    )
     for k in range(KEYS):
         assert fs_put(k, [i * STRIDE for i in range(hi[k], hi[k] + BATCH)]) == BATCH
         hi[k] += BATCH
@@ -106,6 +118,7 @@ for cycle in range(1, CYCLES + 1):
         + str(manifests) + " manifests, " + str(len(objects)) + " objects, WAL end " + str(end)
     )
     most_manifests = max(most_manifests, manifests)
+    first_gone = first_gone or first_manifests[0] not in objects
 
     if cycle % RESTORE_EVERY == 0:
         drill = fs_archive_restore_node(1)
@@ -116,14 +129,11 @@ for cycle in range(1, CYCLES + 1):
 
 final = fs_archive_wait("cursor_total", fs_wal_end(), 120000)
 print(
-    str(CYCLES) + " cycles: " + str(drills) + " restore drills, base generation "
+    str(cycle) + " cycles: " + str(drills) + " restore drills, base generation "
     + str(final["base_generation"]) + ", at most " + str(most_manifests) + " base manifests held"
 )
 assert final["base_generation"] >= 3, (
     "no base was rooted while the sidecar ran: generation " + str(final["base_generation"])
-)
-assert first_manifests[0] not in fs_archive_objects(), (
-    "the first base outlived a window it fell out of long ago: " + first_manifests[0]
 )
 # Writes have stopped, so no base is coming: the window drains to its root.
 assert fs_archive_bases(1, (KEEP_SECS * 4 + 30) * 1000) == 1

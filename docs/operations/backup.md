@@ -319,8 +319,10 @@ interval. `yesnod_archive_objects_deleted_total` stays flat, which is how a
 dashboard tells the two modes apart.
 
 Reclamation runs under the same writer lease as publication, renewed immediately
-before each pass, and is abandoned if the archive state moves while it is
-planning. Run it from the same single sidecar that owns the prefix.
+before each pass, and is abandoned if the archive is re-rooted while it is
+planning: a new base, a new term, another writer, or a WAL cursor that moved
+backward. Cursors advancing as WAL is archived do not abandon a pass. Run it
+from the same single sidecar that owns the prefix.
 
 ### Previewing a pass, and checking an archive is whole
 

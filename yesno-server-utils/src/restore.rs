@@ -1612,7 +1612,6 @@ mod tests {
     }
 
     use super::*;
-    use futures::StreamExt;
     use object_store::path::Path as ObjectPath;
     use object_store::ObjectStore;
     use std::collections::BTreeMap;
@@ -1701,121 +1700,6 @@ mod tests {
         assert_eq!(inspect(&store).await.unwrap().len(), 1);
     }
 
-    /// A store whose listings also name objects that are gone: the listing a
-    /// restore takes just before a reclamation pass deletes from it.
-    ///
-    /// Written out by hand rather than with `async_trait`, which this crate
-    /// does not depend on: a dev-dependency changes the workspace manifest
-    /// that Bazel's crate universe reads, and this needs none.
-    #[derive(Debug)]
-    struct ListsTheReclaimed {
-        inner: Arc<dyn ObjectStore>,
-        reclaimed: Vec<object_store::ObjectMeta>,
-    }
-
-    impl std::fmt::Display for ListsTheReclaimed {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "ListsTheReclaimed({})", self.inner)
-        }
-    }
-
-    type Boxed<'a, T> =
-        std::pin::Pin<Box<dyn std::future::Future<Output = object_store::Result<T>> + Send + 'a>>;
-
-    impl ObjectStore for ListsTheReclaimed {
-        fn put_opts<'a, 'b, 'c>(
-            &'a self,
-            location: &'b ObjectPath,
-            payload: object_store::PutPayload,
-            opts: object_store::PutOptions,
-        ) -> Boxed<'c, object_store::PutResult>
-        where
-            'a: 'c,
-            'b: 'c,
-            Self: 'c,
-        {
-            self.inner.put_opts(location, payload, opts)
-        }
-
-        fn put_multipart_opts<'a, 'b, 'c>(
-            &'a self,
-            location: &'b ObjectPath,
-            opts: object_store::PutMultipartOptions,
-        ) -> Boxed<'c, Box<dyn object_store::MultipartUpload>>
-        where
-            'a: 'c,
-            'b: 'c,
-            Self: 'c,
-        {
-            self.inner.put_multipart_opts(location, opts)
-        }
-
-        fn get_opts<'a, 'b, 'c>(
-            &'a self,
-            location: &'b ObjectPath,
-            options: object_store::GetOptions,
-        ) -> Boxed<'c, object_store::GetResult>
-        where
-            'a: 'c,
-            'b: 'c,
-            Self: 'c,
-        {
-            self.inner.get_opts(location, options)
-        }
-
-        fn delete_stream(
-            &self,
-            locations: futures::stream::BoxStream<'static, object_store::Result<ObjectPath>>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectPath>> {
-            self.inner.delete_stream(locations)
-        }
-
-        fn list(
-            &self,
-            prefix: Option<&ObjectPath>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
-        {
-            let reclaimed: Vec<_> = self
-                .reclaimed
-                .iter()
-                .filter(|meta| prefix.is_none_or(|p| meta.location.prefix_matches(p)))
-                .cloned()
-                .map(Ok)
-                .collect();
-            self.inner
-                .list(prefix)
-                .chain(futures::stream::iter(reclaimed))
-                .boxed()
-        }
-
-        fn list_with_delimiter<'a, 'b, 'c>(
-            &'a self,
-            prefix: Option<&'b ObjectPath>,
-        ) -> Boxed<'c, object_store::ListResult>
-        where
-            'a: 'c,
-            'b: 'c,
-            Self: 'c,
-        {
-            self.inner.list_with_delimiter(prefix)
-        }
-
-        fn copy_opts<'a, 'b, 'c, 'd>(
-            &'a self,
-            from: &'b ObjectPath,
-            to: &'c ObjectPath,
-            options: object_store::CopyOptions,
-        ) -> Boxed<'d, ()>
-        where
-            'a: 'd,
-            'b: 'd,
-            'c: 'd,
-            Self: 'd,
-        {
-            self.inner.copy_opts(from, to, options)
-        }
-    }
-
     /// A restore reads an archive whose sidecar is still reclaiming from it,
     /// so a manifest or WAL descriptor it listed can be gone by its GET. Found
     /// by `e2e/filesystems/archive_soak.py`: a restore drill failed on a
@@ -1847,9 +1731,10 @@ mod tests {
             local.delete(&path).await.unwrap();
         }
         let store = ArchiveStore::new(
-            Arc::new(ListsTheReclaimed {
+            Arc::new(crate::fixture::Interposed {
                 inner: local,
-                reclaimed,
+                also_listed: reclaimed,
+                before_get: None,
             }),
             ObjectPath::ROOT,
         );
