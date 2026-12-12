@@ -57,21 +57,18 @@ The useful accident: `backend_flight.cc` passes its endpoint string straight int
 parses `grpc+unix://` locations. **So the MySQL client can already reach a Unix socket the
 moment the server listens on one** -- a configuration string, not a patch.
 
-### PostgreSQL needs a small client change, and this is the answer to a recorded blocker
+### PostgreSQL and the local writer
 
-`yesno-pg/src/options.rs` has `Transport::Flight { endpoint }` and
-`Transport::Local { data_dir }`, the second declared and unimplemented. The to-do
-`multiprocess-read-only-reader` records why: `Db::open` takes a **non-blocking exclusive
-`flock`** and yesno has no shared or read-only open, so PostgreSQL forking one backend per
-connection means N-1 failures, and a running `yesnod` makes it N.
+The plugin channel ( option A ) has since shipped. Each PostgreSQL backend can
+reach a running `yesnod` over Flight ( `endpoint` ) or the channel ( `socket` ).
+The daemon holds the exclusive writer lock. Opening another writer per backend
+with `Db::open` would fail.
 
-**A peer socket does not work around that blocker; it is the shape that makes it moot.** One
-owner process, N client connections, which is what a socket is for. That reframes the
-backlog: the peer-socket work and `Transport::Local` are **alternatives, not complements**,
-and the peer socket is the one that needs no reader-sharing redesign in the storage engine.
+The engine also supports concurrent `Db::open_reader` handles. Each sees the
+checkpoint published at open and refuses writes. The extension has no transport
+with those semantics, so `Transport::Local` ( `data_dir` ) remains unavailable.
 
-On the client side, tonic needs `connect_with_connector` for a Unix target, so PostgreSQL
-pays a small patch where MySQL pays none.
+For option B, tonic would need `connect_with_connector` for a Unix target.
 
 ## The three gaps if the plugin channel ( option A ) is chosen
 

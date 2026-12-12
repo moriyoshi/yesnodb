@@ -61,24 +61,14 @@ impl fmt::Display for OptionError {
 
 /// How the extension reaches yesno.
 ///
-/// The two are mutually exclusive because they are genuinely different
-/// deployments, not two spellings of one. `Flight` talks to a running `yesnod`
-/// over gRPC; `Local` would open the database directory in-process, which
-/// **does not work yet** — `Db::open` takes an exclusive `flock` and PostgreSQL
-/// forks one backend per connection, so N backends means N-1 failures. See
-/// `multiprocess-read-only-reader` in `TODO.md`.
+/// Choose one server option. `endpoint` and `socket` reach a running
+/// `yesnod`. The parser also recognizes `data_dir`, but opening it fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Transport {
     Flight {
         endpoint: String,
     },
     /// A `yesnod` plugin channel on a Unix socket.
-    ///
-    /// **This is the answer to `Local`'s problem rather than another spelling
-    /// of it.** The reason an in-process transport cannot work is that one
-    /// process must hold the directory lock while PostgreSQL forks a backend
-    /// per connection; a socket inverts that -- one owner, N connections --
-    /// without needing a multi-process reader in the engine.
     ///
     /// It used to cost filter pushdown, and no longer does. The channel grew
     /// `SnapshotEvalCardinality` and `SnapshotEvalLoad` on 2026-10-09, answered
@@ -89,6 +79,8 @@ pub enum Transport {
     Channel {
         socket: String,
     },
+    /// Reserved for in-process access. The core's `Db::open_reader` sees
+    /// only the checkpoint at open and cannot apply buffered writes.
     Local {
         data_dir: String,
     },

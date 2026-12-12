@@ -375,6 +375,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_one_contender_can_replace_the_same_expired_lease() {
+        let inner = slow_store();
+        let prior = ArchiveStore::new(inner.clone(), ObjectPath::ROOT);
+        let lease = prior.acquire_writer(vec![1; 16], 30).await.unwrap();
+        lease.release().await.unwrap();
+
+        // Separate sidecars share the object store but no owner or mutex.
+        // Delaying PUT lets both read the same expired version. Require the
+        // loser to reach the conditional write, ruling out a sequential run.
+        let a = ArchiveStore::new(inner.clone(), ObjectPath::ROOT);
+        let b = ArchiveStore::new(inner, ObjectPath::ROOT);
+        let (left, right) = tokio::join!(
+            a.acquire_writer(vec![2; 16], 30),
+            b.acquire_writer(vec![3; 16], 30),
+        );
+        let (winner, refusal) = match (left, right) {
+            (Ok(lease), Err(error)) | (Err(error), Ok(lease)) => (lease, error),
+            other => panic!("expected exactly one lease owner, got {other:?}"),
+        };
+        assert!(
+            refusal
+                .to_string()
+                .contains("changed while it was being acquired"),
+            "{refusal}"
+        );
+        winner.renew(30).await.unwrap();
+        winner.release().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_live_remote_writer_cannot_be_displaced() {
         let inner = Arc::new(InMemory::new());
         let first = ArchiveStore::new(inner.clone(), ObjectPath::ROOT);

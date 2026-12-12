@@ -1,9 +1,9 @@
 -- The FDW's planning path and its option validation.
 --
--- This fixture asserts **plans and errors**, not rows. The scan transport is
--- not implemented yet, and the point of the phase is that the planner
--- integration can be verified without it — which is also why the last statement
--- expects an error rather than an empty result.
+-- Planning can fall back to an estimate when no server is available.
+-- Scanning must report the connection failure. Check both an unreachable
+-- endpoint and a directory, which the extension cannot use as a live
+-- connection even though the engine supports checkpoint readers.
 
 CREATE EXTENSION yesno_pg;
 
@@ -60,9 +60,9 @@ CREATE FOREIGN TABLE rust_docs ( ordinal bigint ) SERVER yesno
 -- this fixture churn against a live server.
 EXPLAIN ( COSTS OFF ) SELECT ordinal FROM rust_docs;
 
--- The qual is **not** pushed down yet, so it must appear as a Filter above
--- the scan. When phase 2 lands, this line is what proves the qual moved: the
--- Filter disappears. A test that only checked the rows could not tell.
+-- The pushed-down qual appears in the foreign scan expression.
+-- Check the plan even with no server available. The interval for ordinal
+-- 7 should appear in the scan without a separate Filter.
 EXPLAIN ( COSTS OFF ) SELECT ordinal FROM rust_docs WHERE ordinal = 7;
 
 -- ── Execution against an unreachable server ─────────────────────────────────
@@ -71,5 +71,12 @@ EXPLAIN ( COSTS OFF ) SELECT ordinal FROM rust_docs WHERE ordinal = 7;
 -- empty key — the difference between "no matches" and "no answer" is the whole
 -- point, and only one of them is a fact about the data.
 SELECT ordinal FROM rust_docs;
+
+-- A directory parses as a server option but cannot serve a live scan.
+CREATE SERVER by_dir FOREIGN DATA WRAPPER yesno_fdw OPTIONS ( data_dir '/var/lib/yesno' );
+CREATE FOREIGN TABLE local_docs ( ordinal bigint ) SERVER by_dir OPTIONS ( key '42' );
+SELECT ordinal FROM local_docs;
+DROP FOREIGN TABLE local_docs;
+DROP SERVER by_dir;
 
 DROP EXTENSION yesno_pg CASCADE;

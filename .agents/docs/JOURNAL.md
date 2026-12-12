@@ -8798,3 +8798,19 @@ The entry above left one thing unexplained: in three `archive_soak.py` runs, rec
 **Also noticed.** The guest's clock reads 2026-10-15 while Winterbaume stamps objects with the host's 2026-12-08, so `oldest_live` in the guest's `archive gc:` lines is two months after the horizon. Planning is unaffected: it places bases by `checkpoint_time`, which comes from the guest. In production the same skew would make `oldest_live` disagree with the sidecar's clock by however far the two clocks are apart. That is expected, since a lifecycle rule runs on the store's clock.
 
 **A timing dependency of my own, found by the next gate run.** With the fix in, `gate-filesystems.sh` failed `archive_soak.py` on "the first base outlived a window it fell out of long ago". That run did 60 cycles in about 20 s, the fastest yet. The first base can be reclaimed only once the window has passed the second base, which comes `BASE_SECS` later, so that takes about `BASE_SECS + KEEP_SECS` plus a pass, roughly 18 s. The scenario checked for it right after its last cycle, which made the check depend on how fast the host ran a cycle. The loop now runs past `CYCLES` until the first base is gone, and fails at four times `CYCLES`. The claim is unchanged: the first base is reclaimed while writes go on. Three runs passed in 60 or 61 cycles. With `base_secs=100000` it fails, now with "the first base outlived 240 cycles of writes".
+
+## 2026-12-12 -- PostgreSQL readers, archive fencing and the WAL peak
+
+Closed `multiprocess-read-only-reader`. The engine already registers foreign readers and exposes the checkpoint published at open. PostgreSQL still needs a live daemon for its supported transports. Its `data_dir` refusal now points to `endpoint` and `socket`, with a regression test.
+
+Closed `winterbaume-conditional-put-is-not-atomic` by documenting the fixture limit in TESTING.md. The guest retries a foreign lease until readback confirms it stuck. Five lease tests passed against the in-memory store, which supports atomic conditional writes. No upstream report was filed.
+
+Folded `timing-bounds-fail-ci-without-a-code-change` into its last open case, `wal-peak-on-a-slow-ci-runner`. A delayed fourth checkpoint reproduced the peak locally even though both shards rotated. The construction and controls are in `LTM/wal-mvcc-durability-and-concurrency.md`. Added per-interval diagnostics and kept the workload and bound unchanged. The original CI run lacks the data to attribute its peak.
+
+The first PostgreSQL regression called `transport::open` in the standalone unit binary. Linking the live transports pulled in PostgreSQL backend symbols such as `CurrentMemoryContext`. The check now runs in `fdw_plan.sql` and pins the planning warning and execution error. Both PostgreSQL 17 and 18 passed. The workspace gate passed with the Java client skipped because the host lacked `javac`. Running the checkout's Java client gate with the E2E image JDK and running `scripts/gate-java.sh` against the live server both passed.
+
+## 2026-12-12 -- Reclamation with a busy writer and competing archive owners
+
+`a_busy_checkpoint_reclaims_the_preceding_wal_generation` uses the existing checkpoint hook to insert after each of two watermark samples. A large generation must survive the first cut, disappear at the second and leave enough WAL to recover the last insert. The reopened set must match all 4,098 ordinals. This exercises the mechanism behind the uneven-interval reproduction independently of the timed test, whose budget remains unchanged.
+
+`only_one_contender_can_replace_the_same_expired_lease` gives two independent archive handles the same throttled in-memory store. After the previous owner releases its lease, one contender must win and renew. The other must fail at the conditional PUT. A live-owner refusal during GET would let sequential execution pass without testing the race. All six lease cases passed.

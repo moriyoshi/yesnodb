@@ -6,11 +6,9 @@
 //! assignment under contention, and the watermark's consecutive-prefix rule
 //! when versions resolve out of order.
 //!
-//! It is also the prerequisite for measuring two things at all. Group commit
-//! cannot be observed with one writer — there is never a second waiter to batch
-//! — and the WAL rollover guard ( "the physical end still matches the checkpoint
-//! snapshot" ) is *always* true single-threaded, so a single-writer test can
-//! neither see it fail nor prove it holds.
+//! Concurrent writers can share a group commit. They can also append a
+//! record whose version is still above the checkpoint watermark, keeping a
+//! whole generation of the log alive for recovery.
 //!
 //! # What these assert, and what they cannot
 //!
@@ -436,10 +434,9 @@ fn a_snapshot_is_stable_while_writers_and_checkpoints_run() {
 /// direction rather than the number, because how much batching happens depends
 /// on how often threads actually overlap.
 ///
-/// **Log truncation.** The log is cut at a checkpoint only when nothing arrived
-/// while it ran. Single-threaded that is always true, which is why it looked
-/// fine; under contention it may rarely hold, and then the log grows across
-/// checkpoints instead of being reclaimed.
+/// **Log reclamation.** Writers may still need a sealed generation for
+/// recovery. Repeated checkpoints should reclaim older generations as the
+/// watermark advances.
 #[test]
 fn concurrent_commit_cost_is_measured_not_assumed() {
     let dir = tmpdir("commit-cost");
@@ -534,19 +531,57 @@ fn concurrent_commit_cost_is_measured_not_assumed() {
     );
 }
 
+/// Force an uneven pair of intervals without depending on thread scheduling.
+/// Each checkpoint seals a generation with a commit above its watermark.
+/// The second must reclaim the large first generation even though the writer
+/// has again moved ahead. Reopening must replay the last commit.
+#[test]
+fn a_busy_checkpoint_reclaims_the_preceding_wal_generation() {
+    let dir = tmpdir("busy-reclaim");
+    let db = Db::open_with(
+        &dir,
+        DbOptions {
+            shards: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let checkpoint_with_insert = |ordinal| {
+        let before = db.visible();
+        let writer = db.clone();
+        db.set_checkpoint_hook(Some(Arc::new(move || {
+            writer.insert(7, ordinal).unwrap();
+        })));
+        let watermark = db.checkpoint().unwrap();
+        db.set_checkpoint_hook(None);
+        assert_eq!(watermark, before);
+        assert_eq!(db.visible(), before + 1);
+    };
+
+    let mut expected: Vec<u64> = (0..4096).map(|i| i * 3).collect();
+    db.insert_many(7, &expected).unwrap();
+    let large = db.wal_bytes();
+    checkpoint_with_insert(1);
+    assert!(db.wal_bytes() > large, "lost the first pending insert");
+    checkpoint_with_insert(2);
+    let retained = db.wal_bytes();
+    assert!(retained > 0, "lost the second pending insert");
+    assert!(retained < large, "the large generation survived both cuts");
+
+    drop(db);
+    let reopened = Db::open(&dir).unwrap();
+    expected.extend([1, 2]);
+    expected.sort_unstable();
+    let actual = reopened.snapshot().unwrap().load(7).unwrap();
+    assert_eq!(actual.iter().collect::<Vec<_>>(), expected);
+}
+
 /// The log must stay bounded when checkpoints are rare and writes never stop.
 ///
-/// The log is cut at a checkpoint only when nothing arrived while it ran. That
-/// looked like a hole worth closing — under contention the condition ought to
-/// fail most of the time — so cutting the *prefix* instead ( keeping the tail,
-/// so the condition never has to hold ) was built and then reverted, because
-/// across four workload shapes it never measured better: frequent checkpoints,
-/// rare checkpoints, slow checkpoints over a large resident dataset, and a
-/// single shard with a single continuous writer.
-///
-/// This test is what remains of that: it pins the property that matters — the
-/// log does not accumulate the whole write history — without asserting which
-/// mechanism delivers it. See JOURNAL, 2026-08-25.
+/// The checkpoint holds each shard's write lock from snapshot through log
+/// rotation. A record already appended above the visible watermark can keep
+/// that entire generation alive. With rare checkpoints this can amount to an
+/// interval of writes, even when every checkpoint rotates the log.
 #[test]
 fn the_log_stays_bounded_when_checkpoints_are_rare() {
     let dir = tmpdir("rare-ckpt");
@@ -569,10 +604,7 @@ fn the_log_stays_bounded_when_checkpoints_are_rare() {
     )
     .unwrap();
 
-    // A large resident dataset, so each checkpoint does real work and takes long
-    // enough that a continuously-writing thread is essentially certain to append
-    // while it runs. That is what makes the "was the log quiet?" test fail every
-    // time, which is the case a fast checkpoint hides.
+    // Seed a large resident dataset before starting the concurrent workload.
     for k in 100..900u64 {
         db.insert_many(
             k,
@@ -580,7 +612,7 @@ fn the_log_stays_bounded_when_checkpoints_are_rare() {
         )
         .unwrap();
     }
-    db.checkpoint().unwrap();
+    let baseline = db.checkpoint().unwrap();
 
     let stop = Arc::new(AtomicBool::new(false));
     let writers: Vec<_> = (0..3u64)
@@ -598,24 +630,44 @@ fn the_log_stays_bounded_when_checkpoints_are_rare() {
         })
         .collect();
 
-    // Only eight checkpoints, spaced out, while the writers never pause.
+    // Distinguish uneven write traffic from a checkpoint falling behind.
+    // Collect samples without doing any formatting while the writers run.
+    let mut samples = Vec::with_capacity(8);
     let mut peak = 0u64;
     for _ in 0..8 {
+        let start = std::time::Instant::now();
         thread::sleep(std::time::Duration::from_millis(40));
-        db.checkpoint().unwrap();
-        peak = peak.max(db.wal_bytes());
+        let before = db.wal_bytes();
+        let checkpoint = std::time::Instant::now();
+        let watermark = db.checkpoint().unwrap();
+        let after = db.wal_bytes();
+        peak = peak.max(after);
+        samples.push((
+            checkpoint - start,
+            checkpoint.elapsed(),
+            watermark,
+            db.visible(),
+            before,
+            after,
+        ));
     }
     stop.store(true, Ordering::Release);
     let written: u64 = writers.into_iter().map(|h| h.join().unwrap()).sum();
 
     eprintln!("  {written} commits, 8 rare checkpoints, peak log {peak} bytes");
-    // Each record is ~72 bytes, so holding every write would be ~72 * written.
-    // Bounded means holding roughly one checkpoint interval's worth.
-    let all_of_it = written * 40;
+    eprintln!("  initial watermark {baseline}");
+    for (sleep, duration, watermark, visible, before, after) in samples {
+        eprintln!(
+            "  waited {sleep:?}, checkpoint {duration:?}, watermark {watermark}, \
+             visible after {visible}, WAL bytes {before} -> {after}"
+        );
+    }
+    // A single insert here currently writes 120 bytes. Keep the original
+    // budget of 40 bytes per commit across the entire run.
+    let limit = written * 40;
     assert!(
-        peak < all_of_it,
-        "log peaked at {peak} bytes for {written} commits, which is most of the \
-         whole history; the prefix is not being reclaimed"
+        peak < limit,
+        "peak WAL {peak} bytes reached the {limit}-byte limit for {written} commits"
     );
 }
 

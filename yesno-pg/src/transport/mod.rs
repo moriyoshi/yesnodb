@@ -3,13 +3,11 @@
 //! One trait, so the scan callbacks never learn which deployment they are in.
 //! Two exist: Flight over gRPC, and the plugin channel over a Unix socket.
 //!
-//! # The channel is what `Local` was reaching for
+//! # The plugin channel
 //!
-//! The note below explains why an in-process transport cannot work: one process
-//! must hold the directory lock while PostgreSQL forks a backend per
-//! connection. [`channel::ChannelTransport`] does not solve that, it sidesteps
-//! it -- `yesnod` owns the directory and every backend is a peer on a socket --
-//! and it needs no multi-process reader in the engine.
+//! Each PostgreSQL backend can connect to the same local `yesnod` through
+//! [`channel::ChannelTransport`]. The daemon owns the database directory
+//! and serves both reads and writes over the socket.
 //!
 //! It cost filter pushdown until 2026-10-09, because the channel served keys
 //! rather than `yesno-wire` expressions. It no longer does: the protocol carries
@@ -25,18 +23,15 @@
 //!
 //! # Why `Local` is absent
 //!
-//! `Db::open` takes a **non-blocking exclusive `flock`** on the database
-//! directory and yesno has no shared or read-only open. PostgreSQL forks one
-//! backend per connection, so N backends attempting an in-process open means
-//! N-1 failures, and a running `yesnod` makes it N. An in-process transport
-//! therefore needs a genuine multi-process reader in `yesno-core` — including a
-//! cross-process reader registry, because extent reclamation is enforced from
-//! process-local state and a foreign reader is invisible to it. Tracked as
-//! `multiprocess-read-only-reader` in `TODO.md`.
+//! Do not open a writer with `Db::open` in each backend. Only one process
+//! can hold the exclusive writer lock, and a running `yesnod` already owns it.
 //!
-//! Do not implement `Transport` for a `data_dir` server by calling
-//! `Db::open`. It works for exactly one backend and then fails in a way that
-//! looks like a locking bug rather than a design gap.
+//! `Db::open_reader` registers a foreign reader in `READERS` so the writer
+//! can protect its extents from reclamation. The reader sees the checkpoint
+//! published at open, skips WAL replay and refuses mutations. Substituting
+//! it for a live connection could silently hide committed writes until the
+//! next checkpoint and reopen. The extension offers no checkpoint-only
+//! transport and rejects `data_dir` at connection time.
 
 pub mod channel;
 pub mod flight;
@@ -215,21 +210,14 @@ pub fn open(
             channel::ChannelTransport::new(socket, batch_rows)
                 .map(|t| Box::new(t) as Box<dyn Transport>)
         }
-        // Not "unimplemented" in the sense of work that only needs writing.
-        // See this module's header: it needs a multi-process reader in the
-        // engine first.
-        crate::options::Transport::Local { data_dir } => Err(TransportError::Connect {
-            endpoint: data_dir.clone(),
-            why: "the \"data_dir\" transport is not available: it needs a multi-process \
-                  read-only reader in yesno-core, which does not exist yet. Use \
-                  \"endpoint\" or \"socket\" to reach a running yesnod"
-                .into(),
-        }),
+        crate::options::Transport::Local { .. } => Err(TransportError::UnsupportedDataDir),
     }
 }
 
 #[derive(Debug)]
 pub enum TransportError {
+    /// A directory cannot serve as a live daemon connection.
+    UnsupportedDataDir,
     Connect {
         endpoint: String,
         why: String,
@@ -248,6 +236,10 @@ pub enum TransportError {
 impl std::fmt::Display for TransportError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            TransportError::UnsupportedDataDir => f.write_str(
+                "yesno-pg does not support the \"data_dir\" transport. Use \
+                 \"endpoint\" or \"socket\" to reach a running yesnod",
+            ),
             TransportError::Connect { endpoint, why } => {
                 write!(f, "cannot reach yesnod at {endpoint}: {why}")
             }

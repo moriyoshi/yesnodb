@@ -727,6 +727,24 @@ new daemon returns the exact expected sets. Reading the local Protobuf
 remote objects and CAS-fenced state before that cache, and the final independent
 restore is the consistency oracle.
 
+**Archive fencing coverage.** Winterbaume 0.2.11 checks `If-Match` and writes
+the object in separate steps. Multiple PUTs can succeed against one ETag.
+The guest exercises sequential conditional writes to `writer.pb` and
+`state.pb`. It cannot establish that only one competing writer can claim
+an expired lease or publish the next state.
+
+In `e2e/filesystems/archive_reclaim.py`, `fs_archive_fence` writes an expired
+lease naming a foreign owner. An in-flight renewal can overwrite it, so the
+verb reads it back after one second and retries up to ten attempts in total.
+This checks that the simulated takeover took effect. For atomic conditional
+writes, run `cargo test -p yesno-server-utils --lib lease::tests::`. These
+tests use `InMemory` with throttled PUTs. Two independent contenders read
+the same expired lease. Exactly one must acquire it and renew it, and the
+other must lose the conditional write. A sequential refusal at the initial
+read fails the test. Other cases cover overlapping renewals by one owner,
+recovery from a lost renewal response and rejection of a displaced owner's
+renewal and state publication.
+
 The LVM scenario additionally starts `yesno-snapshot-agent` on that exact Unix
 socket. Its systemd unit runs as root with only `CAP_SYS_ADMIN`; an LVM-specific
 drop-in gives `yesnod` an empty capability bounding set. Successful capture,
