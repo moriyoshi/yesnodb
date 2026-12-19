@@ -1539,3 +1539,21 @@ is the honest shape: the win is in **interpretation, not arithmetic**.
 - A literal **allocated a limb vector per occurrence**, costing 2x on every row *including the
   control* -- which is how it stayed invisible: a cost paid by both arms of a comparison does not
   appear in the ratio.
+
+## Residue arms: an interleaved constituent is a residue class ( 2026-12-19 )
+
+**The durable fact.** Under `Interleaved` over `n` sets, constituent `i` is exactly `{ o : o mod n == i }`, and its logical ordinal is `( o - i ) / n`. Each container kind can answer that class without visiting its ordinals one by one:
+
+- **Bitmap**: a mask that repeats every `n / gcd( n, 64 )` words when `n <= 64`. Above 64 there is at most one member per word, so probe `65 536 / n` positions.
+- **Run**: a closed-form count, and the members of one interval are *consecutive* logical ordinals.
+- **Array**: a residue test with no 64-bit division ( Lemire `fastmod`, or a mask for a power of two ).
+
+The chunk's phase, `( prefix << 16 ) mod n`, selects which chunk-local residue a chunk needs, and it is constant when `n` divides 65 536.
+
+**Numbers** ( AArch64, loaded host, ratios rather than absolutes ): one constituent's count is 6-53x faster on arrays, 85-1 900x on bitmaps, and 44-2 400x on runs; extraction is 1.1x to over 1 000x. The crate bench went 1.87 ms -> 1.84 µs for one count and 2.14 ms -> 345 µs for one extraction. Batched counts at arities 3-64 went from 1.2-2.1 ms to 33-241 µs.
+
+**Two traps for the batch, both measured.** `n` independent masked passes **lose** to one walk when `n` is large and the bitmap sparse; hence `bitmap_batch_pays`, using the measured cost ratio `WALK_STEP_IN_WORDS = 4` ( the measured range is 4-16, because a short period vectorizes worse ). And `n` independent closed-form run counts lose at `n = 64` on short runs, so the batch run arm is a single pass: one shared `len / n` addend plus `len mod n` increments, never more work than the walk.
+
+**Construction, so a later session can re-derive rather than re-measure.** 64 chunks from prefix 1 001; scattered at 0.5 %, 5 %, 25 % and 50 %, plus bursts of 64 at 25 % and 4 096 at 50 %; moduli 2 to 1 000; residue 1; best of five ~40 ms batches; three runs. The prototype lives at `.agents-workspace/tmp/stride-coset/` for as long as that directory survives, and the full tables are in JOURNAL `2026-12-19 -- Residue arms for interleaved views`.
+
+**Open, by decision.** A public stride `Expr` leaf, which could fold `And` by the Chinese remainder theorem and prove disjointness exactly, waits for a caller ( `TODO.md` `stride-residue-expr-leaf` ). A stored stride container kind was rejected outright.

@@ -36,7 +36,14 @@
 //! final physical chunk needs ordinal mapping.
 //! For 2/4/8-way bitmap chunks it counts fixed owner masks per word instead of
 //! enumerating set bits, using NEON on little-endian AArch64 and scalar masks
-//! elsewhere; other shapes keep the generic walk. The blocked
+//! elsewhere. Every other interleaved shape goes through
+//! [`coset`](super::coset): an interleaved constituent is the residue class
+//! `o mod n == i`, which a bitmap answers with a repeating word mask, a run in
+//! closed form, and an array with a division-free residue test. One
+//! constituent's count and extraction always take that arm. The batch takes it
+//! for every run container, and for a bitmap when `n` masked passes cost less
+//! than one walk. Arrays in the batch, and blocked views, keep the generic walk.
+//! The blocked
 //! direct-intersection counter sums whole containers without reading their
 //! payloads. Its bitmap arm batches sibling filters in pairs: one architecture
 //! dispatch per container, and each data vector is reused for both
@@ -51,6 +58,7 @@
 //! than rebuilt. That is [`OrdSet::view_select`]'s specialised arm, and it is
 //! `O(chunks)` with no payload access at all.
 
+use super::coset::{self, Residue};
 use super::{View, ViewLayout};
 use crate::{
     chunk_base, split, ChunkStream, CodecError, Container, OrdSet, Prefix48, Result, ORDINAL_MAX,
@@ -614,6 +622,25 @@ fn add_view_cardinalities(
             return;
         }
     }
+    if matches!(view.layout(), ViewLayout::Interleaved) {
+        let n = view.sets();
+        match container {
+            Container::Run(run) => {
+                coset::add_run_residues(n, prefix, run, counts);
+                return;
+            }
+            Container::Bitmap(_)
+                if coset::bitmap_batch_pays(n, container.len())
+                    && crate::unstable_arrow::bitmap_words(container).is_some() =>
+            {
+                for (owner, count) in counts.iter_mut().enumerate() {
+                    *count += Residue::new(n, owner as u32).count(prefix, container);
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
 
     // bitmap_words may decline a healthy mmap bitmap whose payload is not
     // u64-aligned; it is not a kind check. Every other arity and both layouts
@@ -630,7 +657,8 @@ fn add_view_cardinalities(
 ///
 /// This is the non-materializing counterpart of
 /// [`OrdSet::view_cardinalities`]. It uses the same bitmap SIMD helper for
-/// aligned 2/4/8-way interleaved chunks and the same ordinal mapping otherwise.
+/// aligned 2/4/8-way interleaved chunks, the same residue arms for run and
+/// admitted bitmap chunks, and the same ordinal mapping otherwise.
 /// Unlike an `OrdSet`, an arbitrary stream is fallible and untrusted, so empty
 /// chunks, repeated prefixes, prefixes outside 48 bits, and the reserved
 /// `u64::MAX` ordinal are reported as errors.
@@ -759,7 +787,9 @@ pub fn stream_view_ranks(
 impl OrdSet {
     /// Visit every logical ordinal of constituent `set`, ascending.
     ///
-    /// The generic path behind both public entry points.
+    /// The generic path. It answers `Blocked` views whose stride is not
+    /// chunk-aligned, and it is the oracle the aligned arm and the interleaved
+    /// residue arms are diffed against.
     fn for_each_logical(&self, v: &View, set: u32, mut f: impl FnMut(u64)) {
         let Some((lo, hi)) = physical_span(v, set) else {
             return;
@@ -812,6 +842,17 @@ impl OrdSet {
             return OrdSet::new();
         }
         if let Some(out) = self.select_blocked_aligned(v, set) {
+            return out;
+        }
+        if let ViewLayout::Interleaved = v.layout() {
+            // Logical ordinals arrive ascending, so no sort.
+            let mut residue = Residue::new(v.sets(), set);
+            let mut xs = Vec::new();
+            for (p, c) in self.chunks() {
+                residue.select_into(p, c, &mut xs);
+            }
+            let mut out = OrdSet::from_sorted_slice(&xs);
+            out.optimize();
             return out;
         }
         let mut xs = Vec::new();
@@ -874,7 +915,10 @@ impl OrdSet {
     /// [`OrdSet::len_in_range`](crate::OrdSet::len_in_range) — `O(chunks
     /// touched)` with payload access at no more than two of them. Under
     /// `Interleaved` the constituent's ordinals are scattered at stride `sets`,
-    /// so there is nothing to do but walk, and it is `O(nnz)`.
+    /// which is a residue class, so each container answers without walking
+    /// its ordinals. A bitmap is one masked pass, `O(1 024)` words whatever its
+    /// density, and a run is `O(runs)`. Only an array is still `O(nnz)`, with
+    /// a division-free test per value.
     pub fn view_cardinality(&self, v: &View, set: u32) -> u64 {
         if v.check().is_err() || set >= v.sets() {
             return 0;
@@ -885,18 +929,19 @@ impl OrdSet {
             };
             return self.len_in_range(lo, hi);
         }
-        let mut n = 0u64;
-        self.for_each_logical(v, set, |_| n += 1);
-        n
+        let mut residue = Residue::new(v.sets(), set);
+        self.chunks().map(|(p, c)| residue.count(p, c)).sum()
     }
 
     /// Cardinality of every constituent in one batch.
     ///
     /// Interleaved constituents share one physical span. For arities 2, 4 and
     /// 8, an aligned bitmap word has a fixed owner-bit mask per constituent,
-    /// so it can be counted without expanding its set bits. Array, run and
-    /// unaligned bitmap chunks retain the ordinal walk. Other arities use
-    /// that generic walk throughout. Blocked constituents keep their scalar
+    /// so it can be counted without expanding its set bits. At any arity a run
+    /// chunk is counted in closed form, and at other arities an aligned bitmap
+    /// takes one residue mask per constituent when `n` masked passes cost less
+    /// than walking it. Array chunks, unaligned bitmaps and declined bitmaps
+    /// retain the ordinal walk. Blocked constituents keep their scalar
     /// range-count arm, which sums whole containers without payload reads.
     pub fn view_cardinalities(&self, v: &View) -> Vec<u64> {
         let mut counts = vec![0; v.sets() as usize];
@@ -1340,6 +1385,117 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The interleaved residue arms against the generic walk they replaced.
+    ///
+    /// The arities straddle every boundary `coset` branches on: 64, where the
+    /// bitmap arm switches from a mask to probing; powers of two, where the
+    /// array test is a mask; 65 536, above which a chunk holds at most one
+    /// member; and `u32::MAX`, where Lemire's constant and the exact division
+    /// are at their widest. The sources hold all three kinds, a bitmap below
+    /// `ARRAY_MAX` kept by demotion hysteresis, runs shorter and longer than
+    /// the arity, and ordinals at the ceiling, where the chunk phase is large.
+    #[test]
+    fn the_residue_arms_agree_with_the_generic_walk() {
+        let mut hysteresis = OrdSet::from_iter_unsorted((0..4_200u64).map(|i| 65_536 + i * 15));
+        for i in 0..500u64 {
+            hysteresis.remove(65_536 + i * 15);
+        }
+        // A bulk build never chooses `Run`; only `optimize` does.
+        let mut runny = OrdSet::from_iter_unsorted(
+            (0..70_000u64)
+                .chain((0..400u64).flat_map(|b| b * 700..b * 700 + b % 97 + 1))
+                .chain(ORDINAL_MAX - 70_000..=ORDINAL_MAX),
+        );
+        runny.optimize();
+        let sources: Vec<OrdSet> = vec![
+            OrdSet::new(),
+            set_of(&[0, 1, 2, 65_535, 65_536, ORDINAL_MAX]),
+            OrdSet::from_iter_unsorted((0..5_000u64).map(|i| i * 13)),
+            OrdSet::from_iter_unsorted((0..200_000u64).filter(|i| i % 3 != 0)),
+            hysteresis,
+            runny,
+        ];
+        let mut kinds = [0u32; 3];
+        let mut batch_bitmap = [0u32; 2];
+        for src in &sources {
+            for (_, c) in src.chunks() {
+                kinds[c.kind() as usize] += 1;
+            }
+        }
+        assert!(kinds.iter().all(|&k| k > 0), "kinds reached: {kinds:?}");
+        assert!(
+            sources[4]
+                .chunks()
+                .any(|(_, c)| c.kind() == crate::ContainerKind::Bitmap
+                    && (c.len() as usize) < crate::ARRAY_MAX),
+            "the hysteresis source must hold a bitmap below ARRAY_MAX",
+        );
+
+        let arities = [
+            1u32,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            12,
+            63,
+            64,
+            65,
+            100,
+            1_000,
+            65_535,
+            65_536,
+            65_537,
+            1 << 20,
+            u32::MAX,
+        ];
+        let mut compared = 0u32;
+        for src in &sources {
+            for n in arities {
+                let v = View::interleaved(n);
+                // Every residue when that is cheap; otherwise the edges plus
+                // the residues the stored ordinals actually occupy.
+                let mut sets: BTreeSet<u32> = if n <= 16 {
+                    (0..n).collect()
+                } else {
+                    [0, 1, n / 2, n - 1].into_iter().collect()
+                };
+                sets.extend(src.iter().step_by(9_973).map(|o| (o % u64::from(n)) as u32));
+                for set in sets {
+                    let mut xs = Vec::new();
+                    src.for_each_logical(&v, set, |x| xs.push(x));
+                    assert_eq!(
+                        src.view_cardinality(&v, set),
+                        xs.len() as u64,
+                        "n={n} set={set}"
+                    );
+                    let got = src.view_select(&v, set);
+                    assert!(got.iter().eq(xs.iter().copied()), "n={n} set={set}");
+                    compared += 1;
+                }
+                if n <= 65_537 {
+                    let mut want = vec![0u64; n as usize];
+                    for o in src.iter() {
+                        want[(o % u64::from(n)) as usize] += 1;
+                    }
+                    assert_eq!(src.view_cardinalities(&v), want, "n={n} batch");
+                    for (_, c) in src.chunks() {
+                        if c.kind() == crate::ContainerKind::Bitmap {
+                            batch_bitmap[usize::from(coset::bitmap_batch_pays(n, c.len()))] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(compared > 500, "only {compared} comparisons");
+        assert!(
+            batch_bitmap.iter().all(|&k| k > 0),
+            "the batch must both take and decline the bitmap arm: {batch_bitmap:?}"
+        );
     }
 
     /// The specialised arm and the generic walk are two total functions over

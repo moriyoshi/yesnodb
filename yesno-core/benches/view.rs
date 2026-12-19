@@ -148,6 +148,10 @@ fn cardinality(c: &mut Criterion) {
 
 /// Whole-vector cardinalities on one fixed 16-bitmap physical corpus.
 /// The arity changes only the owner masks, not the input volume or encoding.
+///
+/// 2, 4 and 8 take the SIMD owner-mask arm. The others take the residue-mask
+/// arm in `view/coset.rs` when `bitmap_batch_pays` admits them, and the
+/// ordinal walk otherwise, so 3 to 64 spans both sides of that decision.
 fn bitmap_cardinalities(c: &mut Criterion) {
     let mut state = 0x2545_f491_4f6c_dd1du64;
     let packed =
@@ -162,7 +166,7 @@ fn bitmap_cardinalities(c: &mut Criterion) {
         "cardinality fixture must be all bitmap containers",
     );
     let mut group = c.benchmark_group("view/cardinalities");
-    for sets in [2, 4, 8] {
+    for sets in [2, 3, 4, 6, 8, 12, 24, 64] {
         let view = View::interleaved(sets);
         group.bench_function(format!("interleaved_{sets}"), |b| {
             b.iter(|| black_box(&packed).view_cardinalities(black_box(&view)))

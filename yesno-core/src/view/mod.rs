@@ -59,6 +59,7 @@
 use crate::pack::Packing;
 use crate::{CodecError, Container, Prefix48, Result, ORDINAL_MAX};
 
+mod coset;
 mod fold;
 mod select;
 mod sink;
@@ -112,8 +113,8 @@ fn validate_stream_chunk(
 ///
 /// | operation | `Interleaved` | `Blocked` |
 /// |---|---|---|
-/// | extract one constituent | `O(nnz)`, a strided filter | a range window plus an offset |
-/// | cardinality of one constituent | `O(nnz)` | `O(chunks touched)`, payload at ≤ 2 |
+/// | extract one constituent | a residue filter per container; `O(output)` for bitmaps and runs | a range window plus an offset |
+/// | cardinality of one constituent | a residue count per container; `O(nnz)` only for arrays | `O(chunks touched)`, payload at ≤ 2 |
 /// | membership in one constituent | `O(log)` | `O(log)` |
 /// | reaching all `n` slots of one logical ordinal | one cacheline | `n` distant regions |
 ///

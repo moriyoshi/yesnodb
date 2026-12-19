@@ -8814,3 +8814,55 @@ The first PostgreSQL regression called `transport::open` in the standalone unit 
 `a_busy_checkpoint_reclaims_the_preceding_wal_generation` uses the existing checkpoint hook to insert after each of two watermark samples. A large generation must survive the first cut, disappear at the second and leave enough WAL to recover the last insert. The reopened set must match all 4,098 ordinals. This exercises the mechanism behind the uneven-interval reproduction independently of the timed test, whose budget remains unchanged.
 
 `only_one_contender_can_replace_the_same_expired_lease` gives two independent archive handles the same throttled in-memory store. After the previous owner releases its lease, one contender must win and renew. The other must fail at the conditional PUT. A live-owner refusal during GET would let sequential execution pass without testing the race. All six lease cases passed.
+
+
+## 2026-12-19 -- Residue arms for interleaved views
+
+**Where it came from, stated honestly.** The user asked whether the preprint "Arithmetic tensor geometry" ( OpenAI, 2026-12-09 ) had an application here. Its theorems are **lower bounds** on tensor networks over shared indices, stable under a small error and under an error divisible by `2^q`. They yield no encoding, and nothing in them moves the `log2 C( n, m )` floor that `LTM/compression-models-and-space-economics.md` already measures against. Its appendix supplied the one useful idea, and that idea comes from Forney and Trott's earlier work rather than from the new theorem: a set that is a coset of a subgroup has a closed-form minimal structure. The coset relevant to this crate is the residue class `{ o : o mod n == r }`, and **an interleaved view constituent is exactly that class**. The paper is not needed to justify anything below.
+
+**The question, and the instrument.** Before the change, `view_cardinality` and `view_select` under `Interleaved` sent every stored ordinal through `View::logical_of`, a 64-bit `%` and `/` each, and so did the batch `view_cardinalities` at every arity but 2, 4 and 8. The question was whether a per-container residue kernel beats that walk. It was answered outside `src/`, by a standalone crate at `.agents-workspace/tmp/stride-coset/` with a path dependency on `yesno-core`. The construction, so it can be rebuilt: 64 chunks starting at prefix 1 001, chosen so the chunk phase `( prefix << 16 ) mod n` varies; six shapes, scattered at 0.5 %, 5 %, 25 % and 50 % ( arrays at the first two, bitmaps at the last two ), and bursts of 64 at 25 % and of 4 096 at 50 % ( runs after `optimize` ); moduli 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 64, 100 and 1 000, with residue 1 timed. Before any timing, it asserted agreement with `view_cardinality` and `view_select` on residues `0..min( n, 9 )` of every modulus and shape. Timing was best of five ~40 ms batches. There were three runs on an AArch64 host with 20 cores at load average 5-7, unpinned; the spread was narrow next to the ratios.
+
+**Prototype ranges over three runs** ( shipped walk / prototype ):
+
+| shape | one count | one extraction | every count |
+|---|---|---|---|
+| arrays ( 0.5 %, 5 % ) | 6.4-53x | 1.1-1.8x | 0.3x at `n = 24` to 16x at `n = 2` |
+| bitmaps ( 25 %, 50 % ) | 85-1 923x | 1.1-15.7x | 0.5-0.95x at 2/4/8 ( the SIMD arm wins ); 3.2-56x elsewhere |
+| runs of 64 | 44-49x | 2.8-49x | 0.6x at `n = 64` to 21x |
+| runs of 4 096 | 2 017-2 425x | 2.5-1 114x | 31.6-1 010x |
+
+Two rows mattered for the design. In the batch, `n` independent masked passes lose to one walk when `n` is large and the bitmap sparse, so the batch arm needs an admission test. They also lose to the SIMD owner-mask arm at 2/4/8, which therefore keeps precedence. And `n` independent closed-form run counts lose at `n = 64` on short runs, which is why the shipped batch run arm is not `n` passes but a single one ( below ).
+
+**What shipped**, all private to `view/`, so **no public API changed**:
+
+- `view/coset.rs`: `Residue`, with `count` and `select_into` per container. A bitmap takes a repeating mask of `n / gcd( n, 64 )` words for `n <= 64`, and probes the `65 536 / n` positions above that. A run is closed form, and extraction emits consecutive logical ordinals as a range. An array takes Lemire's `fastmod`, or a mask for a power of two. An unaligned store-backed bitmap takes the value test. Logical ordinals come from an exact division: shift out `n`'s power of two, then multiply by the odd part's inverse mod `2^64`, found in five Newton steps.
+- `view_cardinality` and `view_select` take it for every interleaved view. Extraction now builds through `from_sorted_slice` instead of `from_iter_unsorted`, because its output arrives ascending.
+- In the batch, `add_view_cardinalities` ( and with it `stream_view_cardinalities` and the whole-chunk part of `stream_view_ranks` ) keeps the 2/4/8 SIMD arm first. It then takes `add_run_residues` for every run chunk: one shared `len / n` addend plus `len mod n` individual increments, which is never more work than the walk at any `n`. And it takes `n` residue masks for a bitmap when `bitmap_batch_pays( n, len )`, meaning `n * 1 024 <= len * WALK_STEP_IN_WORDS`.
+- **`WALK_STEP_IN_WORDS = 4` is a measured cost ratio, not a knob.** A walk step cost 2.1-2.9 ns, and a masked word 0.14 ns at `n = 64` but 0.55 ns at `n = 3`, where a three-word period vectorizes worse. So the ratio is 4-16, and 4, the low end, errs toward the walk: it declines sparse bitmaps at large `n`, which the per-word costs predict would lose. That is a prediction; no such case was in the corpus.
+
+**`benches/view.rs`, one Criterion run each side, the same afternoon.** The `cardinalities` group gained arities 3, 6, 12, 24 and 64 **before** the change, so these rows are an A/B of the shipped function:
+
+| row | before | after |
+|---|---|---|
+| `view/select/interleaved` ( 4 sets ) | 2.138 ms | 345.2 µs |
+| `view/cardinality/interleaved` | 1.866 ms | 1.837 µs |
+| `view/cardinalities/interleaved_3` | 1.384 ms | 32.92 µs |
+| `interleaved_6` | 2.004 ms | 61.89 µs |
+| `interleaved_12` | 2.114 ms | 120.5 µs |
+| `interleaved_24` | 2.071 ms | 240.9 µs |
+| `interleaved_64` | 1.175 ms | 150.0 µs |
+| `interleaved_2` / `_4` / `_8`, blocked rows | 4.47 / 5.44 / 10.0 µs | unchanged |
+
+`interleaved_64` is cheaper than `_24` because its mask period is one word, against three.
+
+**Tests, and the sabotage that showed they measure something.**
+
+- `view::select::tests::the_residue_arms_agree_with_the_generic_walk` diffs every arm against `for_each_logical`. It covers 18 arities, including 1, 63, 64, 65, 65 535, 65 536, 65 537, `1 << 20` and `u32::MAX`, over sources holding all three kinds, a bitmap below `ARRAY_MAX` kept by demotion hysteresis, and ordinals at the ceiling. It asserts that the batch both admitted and declined a bitmap.
+- `tests/proptest_oracle.rs::interleaved_residue_arms_match_independent_rows` checks against a `%` / `/` `BTreeSet` oracle, covering `view_cardinality`, `view_select`, the batch, `stream_view_cardinalities` and `stream_view_ranks`.
+- `interleaved_cardinalities_accept_an_unaligned_shared_bitmap` now covers arities 3, 5, 64 and 100, so the value-test fallback is executed.
+
+Seven injected bugs, run one at a time from a byte-identical backup: ignoring the chunk phase, dropping the shared run addend, an off-by-one in `count_le`, ignoring the mask period, dropping the power of two from the exact division, starting the probe one late, and an empty unaligned fallback. **Every one turned the property layer red, and all but the last turned the unit test red too.** The unit test cannot see the last because in-memory bitmaps are always aligned, which is exactly why the integration test was widened.
+
+**Two things the fixture guards caught.** The first unit-test draft asserted that all three kinds were present and failed: `from_iter_unsorted` never builds a run container, so the run arms would have gone untested while every comparison passed. In the property test, a "sparse bitmap the batch declines" of 4 000 values turned out to be an array, and it is now 5 000 values with the bitmap prefixes asserted.
+
+**Decided against, the same day.** A public stride `Expr` leaf ( `TODO.md` `stride-residue-expr-leaf` ) is deferred until a caller asks. A *stored* stride container kind was rejected outright: no corpus evidence, no portable Roaring spelling, and 9 -> 16 kind pairs.

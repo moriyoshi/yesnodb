@@ -816,7 +816,9 @@ fn interleaved_cardinalities_accept_an_unaligned_shared_bitmap() {
         "the regression must exercise the unaligned fallback",
     );
     let packed = OrdSet::from_chunks(vec![(0, shared)]);
-    for sets in [2u32, 4, 8] {
+    // 2, 4 and 8 reach the SIMD arm's fallback; the rest reach the residue
+    // arms' value-test fallback, on both sides of the 64 mask/probe boundary.
+    for sets in [2u32, 3, 4, 5, 8, 64, 100] {
         let mut want = vec![0u64; sets as usize];
         let mut rows = vec![BTreeSet::new(); sets as usize];
         for &ordinal in &values {
@@ -825,6 +827,13 @@ fn interleaved_cardinalities_accept_an_unaligned_shared_bitmap() {
         }
         let view = View::interleaved(sets);
         assert_eq!(packed.view_cardinalities(&view), want);
+        for (set, row) in rows.iter().enumerate() {
+            assert_eq!(packed.view_cardinality(&view, set as u32), row.len() as u64);
+            assert!(packed
+                .view_select(&view, set as u32)
+                .iter()
+                .eq(row.iter().copied()));
+        }
         for reduce in [Reduce::Any, Reduce::All, Reduce::Parity] {
             let got = packed.view_fold(&view, reduce);
             assert_invariants(&got);
@@ -908,6 +917,97 @@ proptest! {
             let want = fold_rows(&rows, reduce);
             prop_assert_eq!(eager.iter().collect::<BTreeSet<_>>(), want.clone());
             prop_assert_eq!(streamed.iter().collect::<BTreeSet<_>>(), want);
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    /// Interleaved constituents at arbitrary arity, where the residue arms of
+    /// `view/coset.rs` answer one constituent's count and extraction, every
+    /// run chunk of the batch, and the bitmaps the batch admits.
+    ///
+    /// The oracle is `%` and `/` on each stored ordinal into a `BTreeSet` per
+    /// constituent, so it shares nothing with the arms. The corpus forces all
+    /// three kinds, a dense bitmap the batch admits beside a sparse one it
+    /// declines, runs both shorter and longer than the arity, and a top chunk
+    /// at the ceiling, where the chunk phase `base mod n` is large. The arities
+    /// skip 2, 4 and 8 only for bitmaps' sake, since those take the SIMD arm.
+    #[test]
+    fn interleaved_residue_arms_match_independent_rows(
+        sets in prop::sample::select(vec![
+            1u32, 3, 4, 5, 6, 7, 12, 24, 63, 64, 65, 100, 1_000, 65_537, u32::MAX,
+        ]),
+        phase in 0u64..64,
+        burst in 1u64..200,
+    ) {
+        let high_base = ORDINAL_MAX & !0xffff;
+        let values: Vec<u64> = (0..65_536u64 + 1_024)
+            .filter(|ordinal| (ordinal + phase) % 3 != 0)
+            .chain((2 * 65_536u64)..(2 * 65_536u64 + 5_000))
+            .chain((0..120u64).flat_map(|b| {
+                let start = 4 * 65_536 + b * (burst + 300) + phase;
+                start..start + burst
+            }))
+            .chain((0..5_000u64).map(|i| 6 * 65_536 + (i * 13 + phase) % 65_536))
+            .chain((0..256u64).filter(|low| (low + phase) % 5 == 0).map(|low| high_base + low))
+            .chain(ORDINAL_MAX - burst..=ORDINAL_MAX)
+            .collect();
+        let mut packed = OrdSet::from_iter_unsorted(values.iter().copied());
+        packed.optimize();
+        assert_invariants(&packed);
+        let kinds: BTreeSet<_> = packed.chunks().map(|(_, c)| c.kind() as u8).collect();
+        prop_assert_eq!(kinds.len(), 3, "all three container kinds");
+        // Chunk 0 is dense enough for the batch to admit at every arity up to
+        // 64; chunk 6 holds 5 000 values, which it admits only below 20.
+        let bitmaps: Vec<u64> = packed
+            .chunks()
+            .filter(|(_, c)| c.kind() == ContainerKind::Bitmap)
+            .map(|(p, _)| p)
+            .collect();
+        prop_assert_eq!(bitmaps, vec![0, 6]);
+
+        let n = u64::from(sets);
+        let mut rows: std::collections::BTreeMap<u32, BTreeSet<u64>> = Default::default();
+        for &ordinal in &values {
+            rows.entry((ordinal % n) as u32).or_default().insert(ordinal / n);
+        }
+        let view = View::interleaved(sets);
+        let probe: BTreeSet<u32> = if sets <= 24 {
+            (0..sets).collect()
+        } else {
+            rows.keys().copied().step_by(7).chain([0, 1, sets / 2, sets - 1]).collect()
+        };
+        let empty = BTreeSet::new();
+        for set in probe {
+            let want = rows.get(&set).unwrap_or(&empty);
+            prop_assert_eq!(packed.view_cardinality(&view, set), want.len() as u64, "set={}", set);
+            let got = packed.view_select(&view, set);
+            assert_invariants(&got);
+            prop_assert!(got.iter().eq(want.iter().copied()), "set={}", set);
+        }
+
+        if sets <= 65_537 {
+            let want: Vec<u64> = (0..sets)
+                .map(|set| rows.get(&set).map_or(0, |row| row.len() as u64))
+                .collect();
+            prop_assert_eq!(packed.view_cardinalities(&view), want.clone());
+            let packed = Arc::new(packed);
+            let mut count_stream = packed.stream();
+            prop_assert_eq!(stream_view_cardinalities(&mut count_stream, &view).unwrap(), want);
+            let chunk_logicals = 65_536 / n;
+            for upper in [0, 1, chunk_logicals, 3 * chunk_logicals + 1, high_base / n, u64::MAX] {
+                let want: Vec<u64> = (0..sets)
+                    .map(|set| rows.get(&set).map_or(0, |row| row.range(..upper).count() as u64))
+                    .collect();
+                let mut rank_stream = packed.stream();
+                prop_assert_eq!(
+                    stream_view_ranks(&mut rank_stream, &view, upper).unwrap(),
+                    want,
+                    "upper={}", upper
+                );
+            }
         }
     }
 }
