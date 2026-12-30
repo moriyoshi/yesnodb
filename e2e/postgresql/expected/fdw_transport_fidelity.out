@@ -146,6 +146,38 @@ UNION ALL ( SELECT ordinal FROM n42 WHERE ordinal = 21
                     0
 (1 row)
 
+-- The fixture advertises 16,384 writes per channel commit. Split the
+-- transaction across two keys so neither statement exceeds the limit.
+-- Both keys are private to this test. Check their complete sets after each
+-- commit, when the backend's pending writes can no longer mask a failed flush.
+CREATE FOREIGN TABLE bulk ( ordinal bigint ) SERVER yesno_channel OPTIONS ( key '16400' );
+CREATE FOREIGN TABLE marker ( ordinal bigint ) SERVER yesno_channel OPTIONS ( key '16401' );
+BEGIN;
+INSERT INTO bulk SELECT generate_series(1, 16383);
+INSERT INTO marker VALUES (1);
+COMMIT;
+\pset format unaligned
+PREPARE check_boundary AS
+SELECT ARRAY(SELECT ordinal FROM bulk ORDER BY ordinal)
+           = ARRAY(SELECT generate_series(1, 16383)::bigint) AS bulk_intact,
+       ARRAY(SELECT ordinal FROM marker ORDER BY ordinal) = ARRAY[1::bigint] AS marker_intact;
+EXECUTE check_boundary;
+bulk_intact|marker_intact
+t|t
+(1 row)
+-- One extra write now puts the whole transaction over the limit. Every
+-- ordinal is new, so either a partial flush or a split commit is visible.
+BEGIN;
+INSERT INTO bulk SELECT generate_series(16384, 32767);
+INSERT INTO marker VALUES (2);
+COMMIT;
+psql:e2e/postgresql/sql/fdw_transport_fidelity.sql:131: ERROR:  yesno_fdw: yesnod rpc failed: this transaction needs 16385 writes and the server accepts 16384 in one commit; splitting it would make a partial transaction visible
+EXECUTE check_boundary;
+bulk_intact|marker_intact
+t|t
+(1 row)
+DEALLOCATE check_boundary;
+DROP FOREIGN TABLE marker, bulk;
 -- Dropped explicitly rather than with CASCADE: the notice CASCADE emits lists
 -- every dependent object, and its wording and order are not this fixture's to
 -- assert. Naming them keeps the oracle about the comparison above.

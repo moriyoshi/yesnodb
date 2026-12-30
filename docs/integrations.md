@@ -475,8 +475,12 @@ CREATE SCHEMA postings;
 IMPORT FOREIGN SCHEMA yesno FROM SERVER yesno_named INTO postings;
 ```
 
-The extension supports remote writes, but they are not atomically committed with
-ordinary PostgreSQL heap writes.
+The extension flushes buffered writes once per endpoint at PostgreSQL
+pre-commit. For a Unix socket connection, the daemon advertises a maximum
+number of writes per commit. This limit applies across all statements and
+keys in the transaction for that endpoint. Exceeding it rejects the batch
+before sending any of its writes. Separate endpoints and ordinary PostgreSQL
+heap writes do not share an atomic commit.
 
 ### Index access method
 

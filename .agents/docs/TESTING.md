@@ -565,7 +565,13 @@ launcher.
 
 PostgreSQL additionally starts the shipped Flight service in-process and uses
 `fx_start_tty` for line-flushed, marker-synchronized `psql` sessions, preserving
-byte-exact two-session isolation output without host `stdbuf`. MySQL initializes two private copies of the pinned install. Embedded mode
+byte-exact two-session isolation output without host `stdbuf`. The channel
+fixture also checks the per-commit write limit in `fdw_transport_fidelity.sql`.
+A successful transaction fills two keys at the limit. Another exceeds the
+limit by one. The same backend must return the expected error and re-read
+both complete sets unchanged.
+
+MySQL initializes two private copies of the pinned install. Embedded mode
 runs the C ABI backend and byte-exact `mysqltest` corpus; Flight mode loads the
 native C++ client against the same in-process Flight primitive used by
 PostgreSQL. Both modes assert the engine's schema, boundary, scan, mutation,

@@ -687,9 +687,14 @@ unsafe extern "C-unwind" fn subxact_callback(
 
 /// Flush on commit, discard on abort.
 ///
+/// A refused flush raises a PostgreSQL error at pre-commit. The callback
+/// enters Rust directly from PostgreSQL, so it needs its own guard to
+/// translate the pgrx unwind into a transaction abort in this backend.
+///
 /// # Safety
 ///
 /// Called by PostgreSQL's transaction machinery.
+#[pg_guard]
 unsafe extern "C-unwind" fn xact_callback(
     event: pg_sys::XactEvent::Type,
     _arg: *mut core::ffi::c_void,
