@@ -4210,9 +4210,9 @@ impl WriteBatch {
             let mut o = t.lo;
             'scan: while chosen.len() < t.n as usize {
                 let prefix = o >> crate::CHUNK_BITS;
-                let end = ((prefix + 1) << crate::CHUNK_BITS)
-                    .saturating_sub(1)
-                    .min(t.hi);
+                // Set the low bits in place. The next chunk base would
+                // wrap to zero for the last prefix and restart the scan at 1.
+                let end = (o | u64::from(u16::MAX)).min(t.hi);
                 let c = chunk(t.key, prefix);
                 loop {
                     let free = !c.as_ref().is_some_and(|c| c.contains(o as u16))

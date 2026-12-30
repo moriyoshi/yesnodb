@@ -157,6 +157,43 @@ fn a_take_spans_chunks() {
     assert_eq!(outcome.taken, vec![(0, vec![edge, edge + 1])]);
 }
 
+/// The last chunk has no representable next base. Once the lowest ordinal
+/// is occupied a scan must stay inside the requested interval, even when
+/// there are too few free ordinals to satisfy the take.
+#[test]
+fn a_take_at_the_ordinal_ceiling_stays_in_range() {
+    let dir = CleanDir::new("take-ceiling");
+    let db = Db::open_with(&dir.0, opts(2)).unwrap();
+    let (key, mirror) = keys_on_two_shards(&db);
+    let hi = yesno_core::ORDINAL_MAX;
+    let lo = hi - 4;
+    let mut occupied = BTreeSet::from([lo, lo + 2]);
+    for &o in &occupied {
+        db.insert(key, o).unwrap();
+    }
+    let free: Vec<_> = (lo..=hi).filter(|o| !occupied.contains(o)).collect();
+    let mut batch = db.batch();
+    batch.take_first_absent(key, lo, hi, 3, Some(mirror));
+    let outcome = batch.commit_outcome().unwrap();
+    assert_eq!(outcome.taken, vec![(0, free.clone())]);
+    occupied.extend(&free);
+    assert_eq!(set(&db, key), occupied);
+    assert_eq!(set(&db, mirror), free.into_iter().collect());
+
+    let before = db.visible();
+    let mut batch = db.batch();
+    batch
+        .insert(mirror, 1)
+        .take_first_absent(key, lo, hi, 1, None);
+    assert_eq!(
+        batch.commit_outcome().unwrap_err(),
+        CodecError::PreconditionFailed { rows: vec![1] }
+    );
+    assert_eq!(db.visible(), before);
+    assert_eq!(set(&db, key), occupied);
+    assert!(!set(&db, mirror).contains(&1));
+}
+
 /// The property the whole feature exists for: racing claims of one ordinal
 /// cannot both succeed, and racing takes from one range never hand out an
 /// ordinal twice.
