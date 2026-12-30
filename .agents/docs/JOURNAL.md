@@ -8866,3 +8866,33 @@ Seven injected bugs, run one at a time from a byte-identical backup: ignoring th
 **Two things the fixture guards caught.** The first unit-test draft asserted that all three kinds were present and failed: `from_iter_unsorted` never builds a run container, so the run arms would have gone untested while every comparison passed. In the property test, a "sparse bitmap the batch declines" of 4 000 values turned out to be an array, and it is now 5 000 values with the bitmap prefixes asserted.
 
 **Decided against, the same day.** A public stride `Expr` leaf ( `TODO.md` `stride-residue-expr-leaf` ) is deferred until a caller asks. A *stored* stride container kind was rejected outright: no corpus evidence, no portable Roaring spelling, and 9 -> 16 kind pairs.
+
+
+## 2026-12-20 -- `a_gap_is_taken_between_shards_and_not_by_the_default_path` under Valgrind
+
+A local `scripts/valgrind.sh` run, done to cover the deep job for `ba8d5fd` before the weekly CI timer, failed one test. It was this one, and Valgrind found **0 errors in every binary**, `yesno_core` included. Only the relative timing assertion failed, `plain + gap * 2 < staggered` ( `db/mod.rs`, the last assertion of the test ). The lib binary took 7 326 s under Valgrind on a host at load average 5-7, so both checkpoint timings were inflated many times over, and the fixed 120 ms margin no longer separates them. **This is the fourth recorded failure, and the first since the fastest-of-three mitigation.** That mitigation absorbs one slow fsync. It does not absorb a uniform slowdown of the plain path, which an instrumented run is. `valgrind.sh` keeps only the panic location, so the two durations were not captured.
+
+It is not caused by the residue-arm change: the test touches checkpointing only. The same commit's AddressSanitizer run ( `cargo +nightly test -p yesno-core --lib --tests` ) passed. **Left as is and put to the maintainer**, as before. Two options keep the test's power. Exclude this one test under Valgrind, since a timing claim is not what Valgrind is for. `valgrind.sh`'s `SKIP` list names whole binaries ( `concurrency` ), so this would need a `--skip` test filter on the `yesno_core` run rather than an entry there. Or scale the margin by a measured unit of the plain checkpoint's own work, rather than a fixed 60 ms.
+
+
+## 2026-12-30 -- Conditional writes in the Python and Java clients, checked before commit
+
+The Python and Java conditional-write work, the `take_first_absent` ceiling fix and the PostgreSQL pre-commit guard sat uncommitted from 2026-12-12. Before committing them they were checked as follows. `TODO.md`'s `conditional-operations-in-remaining-clients` points here for the live checks, which that session did not record.
+
+- **Python**: `yesno-flight-python/gate.sh` passed: ruff, mypy, 129 tests including `tests/test_conditional.py` against a real `yesnod`, and the wheel. **The project's own `.venv` cannot run that gate.** It was created when the checkout lived at `~/src/yesno`, so every console script's shebang names an interpreter path that no longer exists, and `uv run mypy` fails with "Failed to spawn: mypy". That was the gate failure recorded on 2026-12-19. The run used `UV_PROJECT_ENVIRONMENT` pointing under `.agents-workspace/tmp/` instead, and the `.venv` was left alone. Recreating it fixes the local gate.
+- **Java**: this host has a Java 21 runtime without a compiler, so Gradle refuses the toolchain. Both checks therefore ran inside `yesno-e2e:local`, which has JDK 21. `scripts/gate-java.sh` ran `e2e/java/client.py`, which passed with 15 verb calls. `yesno-flight-java/gate.sh` ran as the invoking user, with `GRADLE_USER_HOME` under `.agents-workspace/tmp/`, so nothing root-owned lands in the tree. It passed: compile, unit tests and javadoc.
+- **Core and PostgreSQL**: covered by `scripts/gate.sh`, and by `gate-pg.sh`, `gate-mysql.sh` and `gate-search.sh` over the working tree that held them, on 2026-12-19 and 2026-12-20.
+
+## 2026-12-30 -- OSV findings: 48 to 32
+
+The full osv-scanner run on `main` does not fail by design, and it had 47 open code-scanning alerts. A local scan with the workflow's own image, `osv-scanner-action:v2.7.0 --recursive`, over a `git archive HEAD` export found **48 vulnerabilities in 19 packages**. The scanner exits 1 whenever it finds anything, and its JSON is followed by an `Exit code: 1` line, so parse it with `raw_decode`.
+
+Cleared by targeted updates, never a bare `cargo update`:
+- `serde_json` -> 1.0.157 in both Rust lockfiles.
+- `tantivy` 0.26.1 -> 0.27.0, which clears `lru`. The 0.x minor jump needed no change in `yesno-tantivy`.
+- `grpc` -> 1.83.2 and `golang.org/x/net` -> 0.64.0 in both Go modules.
+- `pyarrow` -> 27.0.0, by raising the Python client to 3.11, as the user decided. No `pyarrow` release that fixes the finding supports 3.10.
+
+`MODULE.bazel.lock` was re-pinned by the copy-and-mount procedure in `.bazelrc`. A set comparison of `<repo>__<crate>-<version>` tokens between the old and new lock showed exactly the lockfile changes, in `crates`, `crates_pg17` and `crates_pg18`. A line diff is useless for this check, because it drags in every crate that merely lists a changed one as a dependency.
+
+The rescan found **32 vulnerabilities in 12 packages**. Everything left is upstream, needs a migration, or has no fixed version. `TODO.md` `the-lockfiles-carry-61-known-vulnerabilities` lists each with its path. Two of them are dev-only, and the fix for both belongs in winterbaume rather than here. Its newest `winterbaume-core` still takes `aws-config` with default features, which locks the legacy rustls 0.21 / h2 0.3 stack, and its newest `winterbaume-ec2-generated` still requires `quick-xml` ^0.37.
