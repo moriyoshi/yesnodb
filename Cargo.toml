@@ -74,7 +74,7 @@ yesno-eval = { path = "yesno-eval", version = "0.1.0" }
 # Pinned to the DataFusion release this satellite tracks. DataFusion 55 depends
 # on arrow ^59.2, so the pair aligns with the rest of the workspace exactly.
 datafusion = { version = "55", default-features = false, features = ["sql"] }
-tantivy = { version = "0.26.1", default-features = false }
+tantivy = { version = "0.27.0", default-features = false }
 cranelift-codegen = "0.135.2"
 cranelift-frontend = "0.135.2"
 cranelift-jit = "0.135.2"
