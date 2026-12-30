@@ -39,6 +39,8 @@ public final class LiveDaemonCheck {
   private static final long KEY_D = 7004;
   private static final long KEY_E = 7005;
   private static final long KEY_F = 7006;
+  private static final long SEATS = 7007;
+  private static final long HOLD = 7008;
 
   private LiveDaemonCheck() {}
 
@@ -190,6 +192,53 @@ public final class LiveDaemonCheck {
                     List.of(
                         new ContainerChunk(
                             KEY_F, 0, ContainerChunk.KIND_ARRAY, 3, new byte[] {1, 0, 2, 0})))));
+
+    emitBool(out, "supports_conditions", initial.supports(ServerStats.FEATURE_CONDITIONAL_APPLY));
+    client.apply(List.of(Mutation.insertIfAbsent(SEATS, 3), Mutation.insert(SEATS, 5)));
+    try {
+      client.apply(List.of(
+          Mutation.insertIfAbsent(SEATS, 3),
+          Mutation.insert(SEATS, 4),
+          Mutation.insert(HOLD, 42),
+          Mutation.removeIfPresent(SEATS, 7)));
+    } catch (FlightRuntimeException refusal) {
+      emitLongs(out, "failed_conditions", YesnoClient.failedRows(refusal));
+    }
+    emitInts(out, "seats_after_failure", client.getRoaringBitmap(SEATS));
+    emitInts(out, "hold_after_failure", client.getRoaringBitmap(HOLD));
+
+    YesnoClient.ConditionalAck chosen = client.applyConditional(List.of(
+        Mutation.removeIfPresent(SEATS, 5),
+        Mutation.takeFirstAbsentInto(SEATS, 0, 9, 4, HOLD),
+        Mutation.takeFirstAbsent(SEATS, 10, 19, 1)));
+    emitInt(out, "conditional_rows", chosen.ack().rows());
+    emitLongs(out, "mirrored_choices", chosen.taken().get(1L));
+    emitLongs(out, "other_choices", chosen.taken().get(2L));
+    try {
+      client.applyConditional(List.of(Mutation.takeFirstAbsent(SEATS, 0, 4, 1)));
+    } catch (FlightRuntimeException refusal) {
+      emitLongs(out, "failed_take", YesnoClient.failedRows(refusal));
+    }
+
+    // A take past a full batch must be refused before sending any prefix.
+    List<Mutation> lateTake = new ArrayList<>();
+    for (long i = 0; i < 8192; i++) {
+      lateTake.add(Mutation.insert(KEY_F, i));
+    }
+    lateTake.add(Mutation.takeFirstAbsent(SEATS, 10, 19, 1));
+    long txn = client.beginWrite();
+    try {
+      client.apply(lateTake);
+    } catch (IllegalArgumentException refused) {
+      emitBool(out, "apply_refused_take", true);
+    }
+    try {
+      client.stage(txn, lateTake);
+    } catch (IllegalArgumentException refused) {
+      emitBool(out, "stage_refused_take", true);
+    }
+    client.stage(txn, List.of(Mutation.insertIfAbsent(SEATS, 15)));
+    client.commitWrite(txn);
 
     // ---- the refusals. A status code is the half of the contract that a
     // literal wire vector cannot express, and the half that changes silently.

@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import struct
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeAlias
@@ -14,8 +16,8 @@ import pyarrow.compute as pc
 import pyarrow.flight as flight
 
 from .containers import CONTAINERS_SCHEMA, container_batches
-from .errors import ProtocolError
-from .expression import ORDINAL_LIMIT, QueryRequest, SetExpr, _u64
+from .errors import PreconditionError, ProtocolError
+from .expression import ORDINAL_LIMIT, QueryRequest, SetExpr, _u32, _u64
 from .ticket import Ticket
 
 BATCH_ROWS = 8192
@@ -35,6 +37,10 @@ MUTATIONS_SCHEMA = pa.schema(
     ]
 )
 
+_TAKE_SCHEMA = MUTATIONS_SCHEMA.append(pa.field("count", pa.uint64())).append(
+    pa.field("also", pa.uint64())
+)
+
 #: Row operations carried by :data:`MUTATIONS_SCHEMA`. These numbers go on the
 #: wire and are never reordered.
 OP_INSERT = 0
@@ -42,6 +48,9 @@ OP_REMOVE = 1
 OP_INSERT_RANGE = 2
 OP_REMOVE_RANGE = 3
 OP_DELETE_KEY = 4
+OP_INSERT_IF_ABSENT = 5
+OP_REMOVE_IF_PRESENT = 6
+OP_TAKE_FIRST_ABSENT = 7
 
 #: Capability bits reported by :attr:`ServerStats.features`.
 #:
@@ -62,12 +71,53 @@ FEATURE_CONTAINER_PUT = 1 << 2
 #: Conditional operations in an apply: insert-if-absent, remove-if-present and
 #: take-first-absent, all or nothing across the batch.
 #:
-#: Declared so this client can name every bit the server advertises. Only the Go
-#: client can send these operations so far.
+#: Check before sending conditional rows with apply, apply_conditional or stage.
 FEATURE_CONDITIONAL_APPLY = 1 << 3
 
 TokenProvider: TypeAlias = str | Callable[[], str]
 PemSource: TypeAlias = bytes | bytearray | memoryview | str | os.PathLike[str]
+
+
+class _FailureHeaders(flight.ClientMiddleware):  # type: ignore[misc]
+    """PyArrow reports FAILED_PRECONDITION as ArrowInvalid. Keep the binary trailer."""
+
+    trailer: bytes | None = None
+
+    def received_headers(self, headers: dict[str, list[bytes]]) -> None:
+        rows = headers.get("yesno-failed-rows-bin")
+        if rows and len(rows) == 1 and isinstance(rows[0], bytes):
+            self.trailer = rows[0]
+
+
+_failure_headers: ContextVar[_FailureHeaders | None] = ContextVar("failure_headers", default=None)
+
+
+class ConditionalMiddleware(flight.ClientMiddlewareFactory):  # type: ignore[misc]
+    """Install on externally built Flight clients for typed conditional failures.
+
+    Client(endpoint) installs this automatically. PyArrow invokes start_call
+    on the calling thread, so concurrent requests have separate captures.
+    """
+
+    def start_call(self, info: flight.CallInfo) -> _FailureHeaders | None:
+        return _failure_headers.get()
+
+
+@contextmanager
+def _conditional_errors() -> Iterator[None]:
+    capture = _FailureHeaders()
+    token = _failure_headers.set(capture)
+    try:
+        yield
+    except pa.ArrowException as error:
+        raw = capture.trailer
+        if not raw:
+            raise
+        if len(raw) % 4:
+            raise ProtocolError("malformed conditional failure trailer") from error
+        raise PreconditionError(tuple(row for (row,) in struct.iter_unpack("<I", raw))) from error
+    finally:
+        _failure_headers.reset(token)
 
 
 def _read_pem(source: PemSource | None, *, name: str) -> bytes | None:
@@ -216,6 +266,8 @@ class Mutation:
     lo: int
     hi: int
     op: int
+    count: int | None = None
+    also: int | None = None
 
     def __post_init__(self) -> None:
         """Reject everything the server rejects, on every construction path.
@@ -228,6 +280,15 @@ class Mutation:
         """
 
         _u64(self.key, name="key")
+        if self.op == OP_TAKE_FIRST_ABSENT:
+            _range(self.key, self.lo, self.hi)
+            if self.count is None or _u32(self.count, name="count") == 0:
+                raise ValueError("a take requires a positive count")
+            if self.also is not None:
+                _u64(self.also, name="also")
+            return
+        if self.count is not None or self.also is not None:
+            raise ValueError("only a take can carry count or also")
         if self.op == OP_DELETE_KEY:
             # Carries no ordinals, and the server refuses a whole-key delete
             # that carries bounds rather than ignoring them.
@@ -237,10 +298,11 @@ class Mutation:
                     f"{self.lo}..={self.hi}; it names no range"
                 )
             return
-        if self.op not in (OP_INSERT, OP_REMOVE, OP_INSERT_RANGE, OP_REMOVE_RANGE):
+        points = (OP_INSERT, OP_REMOVE, OP_INSERT_IF_ABSENT, OP_REMOVE_IF_PRESENT)
+        if self.op not in (*points, OP_INSERT_RANGE, OP_REMOVE_RANGE):
             raise ValueError(f"unknown mutation op {self.op}")
         _range(self.key, self.lo, self.hi)
-        if self.op in (OP_INSERT, OP_REMOVE) and self.lo != self.hi:
+        if self.op in points and self.lo != self.hi:
             # A point operation is a range whose bounds are equal. Sending one
             # with hi != lo is a transposed argument, not a range.
             raise ValueError(
@@ -257,6 +319,23 @@ class Mutation:
     def remove(cls, key: int, ordinal: int) -> Mutation:
         key, ordinal = _pair((key, ordinal))
         return cls(key, ordinal, ordinal, OP_REMOVE)
+
+    @classmethod
+    def insert_if_absent(cls, key: int, ordinal: int) -> Mutation:
+        """Insert only if the ordinal was absent before the batch."""
+        return cls(key, ordinal, ordinal, OP_INSERT_IF_ABSENT)
+
+    @classmethod
+    def remove_if_present(cls, key: int, ordinal: int) -> Mutation:
+        """Remove only if the ordinal was present before the batch."""
+        return cls(key, ordinal, ordinal, OP_REMOVE_IF_PRESENT)
+
+    @classmethod
+    def take_first_absent(
+        cls, key: int, lo: int, hi: int, count: int, *, also: int | None = None
+    ) -> Mutation:
+        """Take the lowest count free ordinals in [lo, hi], optionally copying them to also."""
+        return cls(key, lo, hi, OP_TAKE_FIRST_ABSENT, count, also)
 
     @classmethod
     def insert_range(cls, key: int, lo: int, hi: int) -> Mutation:
@@ -306,6 +385,43 @@ class Ack:
             reported = struct.unpack_from("<Q", raw, 8)[0]
             version = reported or None
         return cls(rows=rows, version=version)
+
+
+@dataclass(frozen=True, slots=True)
+class Taken:
+    """The ordinals chosen for one take, indexed across all input rows from zero."""
+
+    row: int
+    ordinals: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ConditionalAck:
+    """A single commit acknowledgement and the choices for every take row."""
+
+    ack: Ack
+    taken: tuple[Taken, ...]
+
+    @classmethod
+    def _decode(cls, raw: bytes, expected: dict[int, int]) -> ConditionalAck:
+        ack = Ack._decode(raw[:16] if expected else raw)
+        offset = 16
+        taken = []
+        for index, size in expected.items():
+            if len(raw) - offset < 8:
+                raise ProtocolError("missing or truncated take header")
+            row, count = struct.unpack_from("<II", raw, offset)
+            offset += 8
+            if row != index or count != size:
+                raise ProtocolError("take row or count does not match the request")
+            if len(raw) - offset < count * 8:
+                raise ProtocolError("truncated take ordinals")
+            ordinals = struct.unpack_from(f"<{count}Q", raw, offset)
+            taken.append(Taken(row, ordinals))
+            offset += count * 8
+        if len(raw) > offset:
+            raise ProtocolError("unexpected trailing take data")
+        return cls(ack, tuple(taken))
 
 
 @dataclass(frozen=True, slots=True)
@@ -412,7 +528,9 @@ class Client:
             if write_size_limit_bytes <= 0:
                 raise ValueError("write_size_limit_bytes must be positive")
             connection_arguments["write_size_limit_bytes"] = write_size_limit_bytes
-        self._flight = flight.connect(location, **connection_arguments)
+        self._flight = flight.connect(
+            location, middleware=[ConditionalMiddleware()], **connection_arguments
+        )
 
     @classmethod
     def from_flight_client(
@@ -424,7 +542,11 @@ class Client:
         timeout: float | None = None,
         headers: Iterable[tuple[str, str]] = (),
     ) -> Client:
-        """Wrap an already configured Flight client."""
+        """Wrap an already configured Flight client.
+
+        Include ConditionalMiddleware() in its middleware list to receive
+        PreconditionError. Otherwise PyArrow propagates its native error.
+        """
 
         instance = cls.__new__(cls)
         instance._flight = client
@@ -581,9 +703,22 @@ class Client:
 
         This is the difference from :meth:`insert`, which commits per record
         batch and can only report the last of several versions.
+
+        Point conditions are evaluated before the batch. Use
+        :meth:`apply_conditional` for takes. Both methods buffer the encoded
+        batches before sending them so a late validation error sends nothing.
         """
 
-        return self._put_mutations(b"apply", mutations)
+        return self._put_mutations(b"apply", mutations).ack
+
+    def apply_conditional(self, mutations: Iterable[Mutation]) -> ConditionalAck:
+        """Commit once and report the ordinals chosen by every take.
+
+        Check FEATURE_CONDITIONAL_APPLY first. Conditions refer to the
+        pre-batch state. A failed condition rejects the whole call and
+        raises PreconditionError with the zero-based failed rows.
+        """
+        return self._put_mutations(b"apply", mutations, allow_takes=True)
 
     def insert_containers(self, sets: Iterable[tuple[int, Iterable[int]]]) -> Ack:
         """Insert whole sets as **container payloads**, in one commit.
@@ -637,6 +772,9 @@ class Client:
         """Stage mutations into ``txn``, returning the rows accepted.
 
         Staged rows are invisible to readers until :meth:`commit_write`.
+        Point conditions are checked at commit. Takes require
+        :meth:`apply_conditional`. Each stage buffers its encoded batches
+        before sending the first one.
 
         A staging error is fatal to the whole transaction. Mutations are sent
         in batches, and a failure in a later batch leaves earlier ones staged
@@ -647,7 +785,7 @@ class Client:
         """
 
         command = b"txn:" + _txn_handle(txn).to_bytes(8, "little")
-        return self._put_mutations(command, mutations).rows
+        return self._put_mutations(command, mutations).ack.rows
 
     def commit_write(self, txn: WriteTxn) -> int:
         """Publish everything staged in ``txn``, returning its version.
@@ -664,7 +802,8 @@ class Client:
         closed is not recovering.
         """
 
-        body = self._action("commit_write", _txn_handle(txn).to_bytes(8, "little"))
+        with _conditional_errors():
+            body = self._action("commit_write", _txn_handle(txn).to_bytes(8, "little"))
         if len(body) != 8:
             raise ProtocolError(f"yesnodb commit_write returned {len(body)} bytes instead of 8")
         return int.from_bytes(body, "little")
@@ -740,32 +879,40 @@ class Client:
             batches = _pair_batches(pairs)
         return self._put_batches_acked(batches, command)
 
-    def _put_mutations(self, command: bytes, mutations: Iterable[Mutation]) -> Ack:
+    def _put_mutations(
+        self, command: bytes, mutations: Iterable[Mutation], *, allow_takes: bool = False
+    ) -> ConditionalAck:
+        # PyArrow closes a partially written stream as a successful end of
+        # input, even after a local error. Encode before opening DoPut so
+        # a late invalid row cannot commit or stage an earlier prefix.
+        takes: dict[int, int] = {}
+        batches = list(_mutation_batches(mutations, takes, allow_takes))
+        if allow_takes and not takes:
+            batches = [batch.select(MUTATIONS_SCHEMA.names) for batch in batches]
+        schema = _TAKE_SCHEMA if takes else MUTATIONS_SCHEMA
         descriptor = flight.FlightDescriptor.for_command(command)
-        writer, acknowledgements = self._flight.do_put(
-            descriptor, MUTATIONS_SCHEMA, self._call_options()
-        )
-        sent = 0
-        acknowledged: Ack | None = None
-        try:
-            for batch in _mutation_batches(mutations):
-                writer.write_batch(batch)
-                sent += batch.num_rows
-            writer.done_writing()
-
-            while True:
-                metadata = acknowledgements.read()
-                if metadata is None:
-                    break
-                acknowledged = Ack._decode(bytes(metadata))
-        finally:
-            # PyArrow reports some server-side DoPut failures only here.
-            writer.close()
+        options = self._call_options()
+        acknowledged: ConditionalAck | None = None
+        with _conditional_errors():
+            writer, acknowledgements = self._flight.do_put(descriptor, schema, options)
+            try:
+                for batch in batches:
+                    writer.write_batch(batch)
+                writer.done_writing()
+                while True:
+                    metadata = acknowledgements.read()
+                    if metadata is None:
+                        break
+                    acknowledged = ConditionalAck._decode(bytes(metadata), takes)
+            finally:
+                # PyArrow reports some server-side DoPut failures only here.
+                writer.close()
 
         if acknowledged is None:
             raise ProtocolError("yesnodb returned no ingest acknowledgement")
-        if acknowledged.rows != sent:
-            raise ProtocolError(f"yesnodb acknowledged {acknowledged.rows} of {sent} mutations")
+        sent = sum(batch.num_rows for batch in batches)
+        if acknowledged.ack.rows != sent:
+            raise ProtocolError(f"yesnodb acknowledged {acknowledged.ack.rows} of {sent} mutations")
         return acknowledged
 
     def _put_batches(self, batches: Iterable[pa.RecordBatch], command: bytes) -> int:
@@ -944,29 +1091,36 @@ def _txn_handle(txn: WriteTxn) -> int:
     return _u64(txn.handle, name="transaction handle")
 
 
-def _mutation_batch(rows: list[Mutation]) -> pa.RecordBatch:
-    return pa.record_batch(
-        [
-            pa.array([row.key for row in rows], type=pa.uint64()),
-            pa.array([row.lo for row in rows], type=pa.uint64()),
-            pa.array([row.hi for row in rows], type=pa.uint64()),
-            pa.array([row.op for row in rows], type=pa.uint8()),
-        ],
-        schema=MUTATIONS_SCHEMA,
-    )
-
-
-def _mutation_batches(mutations: Iterable[Mutation]) -> Iterator[pa.RecordBatch]:
+def _mutation_batches(
+    mutations: Iterable[Mutation], takes: dict[int, int], allow_takes: bool
+) -> Iterator[pa.RecordBatch]:
     rows: list[Mutation] = []
-    for mutation in mutations:
+    for index, mutation in enumerate(mutations):
         if not isinstance(mutation, Mutation):
             raise TypeError("mutations must be Mutation values")
+        if mutation.count is not None:
+            if not allow_takes:
+                raise ValueError("take_first_absent requires apply_conditional")
+            takes[index] = mutation.count
         rows.append(mutation)
         if len(rows) == BATCH_ROWS:
-            yield _mutation_batch(rows)
+            yield _mutation_batch(rows, allow_takes)
             rows = []
     if rows:
-        yield _mutation_batch(rows)
+        yield _mutation_batch(rows, allow_takes)
+
+
+def _mutation_batch(rows: list[Mutation], allow_takes: bool) -> pa.RecordBatch:
+    columns = [
+        pa.array([row.key for row in rows], type=pa.uint64()),
+        pa.array([row.lo for row in rows], type=pa.uint64()),
+        pa.array([row.hi for row in rows], type=pa.uint64()),
+        pa.array([row.op for row in rows], type=pa.uint8()),
+    ]
+    if allow_takes:
+        columns.append(pa.array([row.count for row in rows], type=pa.uint64()))
+        columns.append(pa.array([row.also for row in rows], type=pa.uint64()))
+    return pa.record_batch(columns, schema=_TAKE_SCHEMA if allow_takes else MUTATIONS_SCHEMA)
 
 
 def _check_container_batch(batch: pa.RecordBatch) -> None:

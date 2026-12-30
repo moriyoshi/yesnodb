@@ -81,6 +81,47 @@ try (YesnoClient client = YesnoClient.connect(location)) {
 materializing the result. A query ticket is not a lease: if the server has
 reclaimed its version, plan the query again before retrying the fetch.
 
+## Conditional writes
+
+Check `ServerStats.FEATURE_CONDITIONAL_APPLY` before using conditions. An
+`insertIfAbsent` or `removeIfPresent` checks the state before the batch.
+If any condition fails, the whole batch fails, including ordinary writes.
+Use `applyConditional` to receive the choices made by a take.
+
+```java
+import dev.yesnodb.client.Mutation;
+import dev.yesnodb.client.ServerStats;
+import org.apache.arrow.flight.FlightRuntimeException;
+
+if (client.supports(ServerStats.FEATURE_CONDITIONAL_APPLY)) {
+  try {
+    var result = client.applyConditional(List.of(
+        Mutation.insertIfAbsent(90, 1),
+        Mutation.takeFirstAbsentInto(42, 0, 99, 2, 43)));
+    List<Long> choices = result.taken().get(1L);
+    long version = result.ack().version();
+  } catch (FlightRuntimeException refusal) {
+    List<Long> rows = YesnoClient.failedRows(refusal);
+    if (rows.isEmpty()) {
+      throw refusal;
+    }
+    System.out.println(rows);
+  }
+}
+```
+
+The second row takes the two lowest free ordinals in the inclusive range
+and inserts them under both keys 42 and 43. Explicit inserts in the batch
+also reserve ordinals. Use `takeFirstAbsent` to omit the mirror key.
+Both the choices and the failed rows use zero-based indices across the entire
+call. Arrow Java maps failed preconditions to `INVALID_ARGUMENT`, so
+`failedRows` reads the binary trailer to distinguish a condition failure.
+
+`apply` and `stage` accept point conditions and reject takes because they
+cannot report choices. Staged conditions are checked at `commitWrite`.
+Each mixed write call collects its input before sending any Arrow batches,
+so a late invalid row cannot leave a partial write on the server.
+
 ## Writing whole sets
 
 The pair wire costs one row per ordinal. `applyContainers` costs one row per

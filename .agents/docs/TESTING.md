@@ -594,7 +594,8 @@ a schema whose metadata moved.
 `flight_location` to `java_client()`, and asserts every observation against
 Python's own sets before re-reading the same server through the harness's Rust
 Flight client -- two independent implementations agreeing about one server's
-state. The Java side is a `main` that **prints** and asserts nothing, so the
+state. Conditional writes exercise the binary failed-row trailer, mirrored and
+unmirrored choices, and a point condition held until commit. The Java side is a `main` that **prints** and asserts nothing, so the
 oracle is Python's arithmetic rather than the client agreeing with itself. The
 one judgement it makes locally is the name of a refusal's status code, which a
 scenario cannot observe from outside the client.

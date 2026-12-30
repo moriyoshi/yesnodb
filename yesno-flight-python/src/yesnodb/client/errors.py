@@ -15,3 +15,11 @@ class ExpressionError(ValueError, YesnoError):
 
 class TicketError(ValueError, YesnoError):
     """A query ticket has a malformed wire representation."""
+
+
+class PreconditionError(YesnoError):
+    """The conditional commit failed. No mutations were applied."""
+
+    def __init__(self, rows: tuple[int, ...]) -> None:
+        self.rows = rows
+        super().__init__(f"conditions failed at zero-based rows {rows}")

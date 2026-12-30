@@ -133,11 +133,32 @@ of having its stream reinterpreted. `insert` and `remove` carry two non-null
 batch.
 
 `apply` carries a mixed-operation stream and commits the whole call as one
-version. Its columns are `key`, `lo`, `hi` and `op`, all non-null: `op` selects
-insert, remove, insert-range, remove-range, or delete-key, `lo` and `hi` bound
-an inclusive range, and a single-ordinal operation sets them equal. Operations
-apply in stream order, which is what lets a change-data feed replay a
-delete-then-reinsert of the same key without the two reordering.
+version. The required columns are `key`, `lo`, `hi` and `op`. The operation
+selects an insert, removal, range change, key deletion or conditional write.
+Bounds are inclusive and a single-ordinal operation sets them equal.
+Operations apply in stream order, which lets a change-data feed replay a
+delete followed by a reinsert of the same key.
+
+Check for `FEATURE_CONDITIONAL_APPLY` before sending conditional writes.
+The Go, Rust, Python and Java clients support three operations.
+
+| Operation | Code | Effect |
+|---|---|---|
+| `insert_if_absent` | 5 | Insert an ordinal only if it was absent. |
+| `remove_if_present` | 6 | Remove an ordinal only if it was present. |
+| `take_first_absent` | 7 | Insert the requested number of lowest free ordinals in the range. Optionally insert the same choices under a second key. |
+
+Conditions use membership before the batch. Removing an ordinal in the
+batch does not free it for a take. Takes also skip explicit inserts in the
+batch and choices already made for that key. A failed condition or too few
+free ordinals rejects the entire batch, including ordinary writes. The
+`FAILED_PRECONDITION` response carries the zero-based failed row indices as
+little-endian unsigned 32-bit integers in the `yesno-failed-rows-bin` trailer.
+
+A stream with takes adds nullable `UInt64` columns `count` and `also`.
+A take requires a count from 1 through 4,294,967,295. A null `also` omits the
+second key. Use a call that returns the choices. Retrying after a lost
+acknowledgement can allocate a second group of ordinals.
 
 For dense sets, `apply` also accepts the container schema: non-null `key`,
 `prefix48`, `kind`, `cardinality`, and `payload` columns. Each row is one
@@ -162,24 +183,19 @@ support in its capability flags; open transactions are bounded in number, in
 staged rows, and by a deadline, so an abandoned one is reclaimed rather than
 held.
 
-The ingest acknowledgement is little-endian `app_metadata`: the accepted count
-first, then the committed version. The count is the number of rows for pair or
-mixed-operation batches, and the sum of decoded cardinalities for container
-batches. Read it from the leading eight bytes and treat any other total width
-than eight or sixteen as a
-protocol error. A sixteen-byte acknowledgement whose version is zero committed
-nothing, because no commit is ever assigned version zero; an eight-byte one comes
-from a server predating the version field, so a client should lose the version
-rather than the call.
+Ingest acknowledgements use little-endian `app_metadata`. The first eight
+bytes give the accepted row count, or the sum of decoded cardinalities for
+container batches. The next eight give the commit version. Zero means no
+version was committed. Older servers return only the count.
 
-Naming a version is what makes a read-your-writes read expressible. Pass the
-version an ingest reported when planning a query at a caller-selected version:
-that read is bound to a database state containing the write, and the server waits
-briefly for a version that is merely not visible yet rather than refusing it. The
-version is honoured exactly, so a coordinator fanning one query across several
-endpoints still gets one instant. A read that does not name a version sees
-whatever the visible watermark has reached, which is not necessarily the client's
-own most recent write.
+Only a call with takes has more than sixteen bytes. Each take adds its
+zero-based row index and choice count as unsigned 32-bit integers followed
+by that many unsigned 64-bit ordinals in ascending order.
+
+A successful commit is visible on its leader before acknowledgement.
+A fresh read can include later changes. Pass the acknowledged version to
+read at that exact instant across endpoints. A lagging endpoint waits
+briefly for that version. A reclaimed version requires a new plan.
 
 ### Python client
 

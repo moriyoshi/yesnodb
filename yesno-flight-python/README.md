@@ -21,6 +21,46 @@ with Client("http://127.0.0.1:50051") as client:
     assert client.query(expression).collect_ordinals() == [1, 5]
 ```
 
+## Conditional writes
+
+Use `Mutation.insert_if_absent` and `Mutation.remove_if_present` with
+`apply`, `apply_conditional` or `stage`. A take needs `apply_conditional` so
+the caller receives the chosen ordinals. The example reserves two free
+ordinals under key 42 and records them under key 43 in the same commit.
+
+```python
+from yesnodb.client import FEATURE_CONDITIONAL_APPLY, Client, Mutation, PreconditionError
+
+with Client("http://127.0.0.1:50051") as client:
+    if client.supports(FEATURE_CONDITIONAL_APPLY):
+        try:
+            result = client.apply_conditional([
+                Mutation.insert_if_absent(44, 10),
+                Mutation.take_first_absent(42, 0, 99, 2, also=43),
+            ])
+        except PreconditionError as error:
+            print("Nothing applied. Failed rows", error.rows)
+        else:
+            print(result.ack.version, result.taken[0].ordinals)
+```
+
+Conditions see the state before the batch. Each take selects the lowest
+available ordinals in its inclusive range, skipping inserts and prior
+selections under that key in the batch. Both `Taken.row` and the indices
+in `PreconditionError.rows` count all input rows from zero, across record
+batches. For staged writes the conditions run at `commit_write`.
+
+A client created with `Client(endpoint)` captures the binary failure trailer
+automatically. If you wrap a PyArrow client with `Client.from_flight_client`,
+import `ConditionalMiddleware` from `yesnodb.client` and pass
+`middleware=[ConditionalMiddleware()]` to `pyarrow.flight.connect` when
+creating it. Without the middleware, failures propagate as PyArrow exceptions.
+
+The mutation methods buffer each call's encoded Arrow batches in memory.
+A generator that fails after several batches therefore sends no partial
+write. For large inputs, use several bounded `stage` calls in one transaction
+when you need point conditions only.
+
 ## Writing whole sets
 
 The pair wire costs one row per ordinal. `insert_containers` costs one row per

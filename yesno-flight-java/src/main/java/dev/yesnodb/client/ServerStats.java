@@ -31,8 +31,7 @@ public record ServerStats(
    * Conditional operations in an apply: insert-if-absent, remove-if-present and take-first-absent,
    * all or nothing across the batch.
    *
-   * <p>Declared so this client can name every bit the server advertises. Only the Go client can
-   * send these operations so far.
+   * <p>Check this before sending conditions with {@link YesnoClient#applyConditional}.
    */
   public static final long FEATURE_CONDITIONAL_APPLY = 1L << 3;
 

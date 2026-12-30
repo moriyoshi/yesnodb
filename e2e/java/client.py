@@ -32,6 +32,8 @@ C = 7003
 D = 7004
 E = 7005
 F = 7006
+SEATS = 7007
+HOLD = 7008
 
 srv = srv_start("java-client", shards=2)
 f = srv_flight(srv)
@@ -100,6 +102,22 @@ assert obs["container_advanced_version"] is True, obs
 assert obs["cardinality_e"] == len(epsilon), obs
 assert obs["lying_container_status"] == "INVALID_ARGUMENT", obs
 
+# ---- failed conditions cancel all writes, including ordinary rows on another key.
+seats = {3, 5}
+assert obs["supports_conditions"] is True, obs
+assert obs["failed_conditions"] == [0, 3], obs
+assert obs["seats_after_failure"] == sorted(seats), obs
+assert obs["hold_after_failure"] == [], obs
+hold = sorted(set(range(10)) - seats)[:4]
+other = sorted(set(range(10, 20)) - seats)[:1]
+assert obs["conditional_rows"] == 3, obs
+assert obs["mirrored_choices"] == hold, obs
+assert obs["other_choices"] == other, obs
+assert obs["failed_take"] == [0], obs
+assert obs["apply_refused_take"] is True, obs
+assert obs["stage_refused_take"] is True, obs
+seats = (seats - {5}) | set(hold) | set(other) | {15}
+
 # ---- the refusals. A status code is the half of the contract a wire vector
 # cannot express, and the half that changes without anyone noticing.
 assert obs["short_ticket_status"] == "INVALID_ARGUMENT", obs
@@ -134,6 +152,8 @@ assert flight_get(f, C) == sorted(gamma)
 assert flight_get(f, D) == []
 assert flight_get(f, E) == sorted(epsilon)
 assert flight_get(f, F) == []
+assert flight_get(f, SEATS) == sorted(seats)
+assert flight_get(f, HOLD) == hold
 assert flight_info(f, A)["total_records"] == len(alpha)
 
 # ---- and the daemon still gives the database back after all of that.

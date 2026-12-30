@@ -7,8 +7,10 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
 import org.apache.arrow.flight.Action;
@@ -17,6 +19,7 @@ import org.apache.arrow.flight.Criteria;
 import org.apache.arrow.flight.FlightClient;
 import org.apache.arrow.flight.FlightDescriptor;
 import org.apache.arrow.flight.FlightInfo;
+import org.apache.arrow.flight.FlightRuntimeException;
 import org.apache.arrow.flight.FlightStream;
 import org.apache.arrow.flight.Location;
 import org.apache.arrow.flight.PutResult;
@@ -32,6 +35,7 @@ import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
+import org.apache.arrow.vector.types.pojo.Schema;
 import org.roaringbitmap.IntIterator;
 import org.roaringbitmap.RoaringBitmap;
 
@@ -58,6 +62,11 @@ public final class YesnoClient implements AutoCloseable {
       new Field("hi", FieldType.notNullable(new ArrowType.Int(64, false)), null);
   private static final Field OP_FIELD =
       new Field("op", FieldType.notNullable(new ArrowType.Int(8, false)), null);
+  private static final Field COUNT_FIELD =
+      new Field("count", FieldType.nullable(new ArrowType.Int(64, false)), null);
+  private static final Field ALSO_FIELD =
+      new Field("also", FieldType.nullable(new ArrowType.Int(64, false)), null);
+  private static final String FAILED_ROWS = "yesno-failed-rows-bin";
   // The container wire is chosen by the server comparing schemas exactly, so
   // a field that misses by name, width or nullability is read as the mutation
   // wire instead, and refused as that.
@@ -289,9 +298,45 @@ public final class YesnoClient implements AutoCloseable {
    * the order given, which is what lets a change-data feed replay a delete-then-reinsert of one key
    * without the two reordering. This is the difference from {@link #insert}, which commits per
    * record batch and can only report the last of several versions.
+   *
+   * <p>Point conditions are checked against the state before the batch. A failed condition
+   * rejects the whole call. For a take use {@link #applyConditional}. The input is collected
+   * before opening DoPut so a late invalid row cannot send a partial batch.
    */
   public IngestAck apply(Iterable<Mutation> mutations, CallOption... options) {
-    return putMutations(mutations, PUT_APPLY, options);
+    return putMutations(mutations, PUT_APPLY, false, options).ack();
+  }
+
+  /**
+   * One atomic {@link #apply} including any takes, returning the ordinals chosen by row index.
+   * Check {@link ServerStats#FEATURE_CONDITIONAL_APPLY} first. This method buffers the input
+   * once to choose the Arrow schema before sending the first batch.
+   * A refusal applies nothing. See {@link #failedRows} for the failed conditions.
+   */
+  public ConditionalAck applyConditional(Iterable<Mutation> mutations, CallOption... options) {
+    return putMutations(mutations, PUT_APPLY, true, options);
+  }
+
+  /**
+   * Zero-based failed row indices, or an empty list if the error has no valid trailer.
+   * Arrow Java maps FAILED_PRECONDITION to INVALID_ARGUMENT, so the binary trailer
+   * distinguishes a failed condition from an invalid request.
+   */
+  public static List<Long> failedRows(FlightRuntimeException error) {
+    var headers = error.status().metadata();
+    if (headers == null || !headers.containsKey(FAILED_ROWS)) {
+      return List.of();
+    }
+    byte[] bytes = headers.getByte(FAILED_ROWS);
+    if (bytes.length % Integer.BYTES != 0) {
+      return List.of();
+    }
+    ByteBuffer buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+    List<Long> rows = new ArrayList<>();
+    while (buffer.hasRemaining()) {
+      rows.add(Integer.toUnsignedLong(buffer.getInt()));
+    }
+    return List.copyOf(rows);
   }
 
   /**
@@ -383,7 +428,8 @@ public final class YesnoClient implements AutoCloseable {
   /**
    * Stages mutations into an open transaction, returning the rows accepted.
    *
-   * <p>Staged rows are invisible to readers until {@link #commitWrite}.
+   * <p>Staged rows are invisible to readers until {@link #commitWrite}, when point conditions
+   * are evaluated. Takes require {@link #applyConditional}.
    *
    * <p>A staging error is fatal to the whole transaction. Mutations are sent in batches, and a
    * failure in a later batch leaves earlier ones staged with no way to withdraw them, so the
@@ -395,7 +441,7 @@ public final class YesnoClient implements AutoCloseable {
     byte[] command = new byte[PUT_TXN_PREFIX.length + 8];
     System.arraycopy(PUT_TXN_PREFIX, 0, command, 0, PUT_TXN_PREFIX.length);
     ByteBuffer.wrap(command, PUT_TXN_PREFIX.length, 8).order(ByteOrder.LITTLE_ENDIAN).putLong(txn);
-    return putMutations(mutations, command, options).rows();
+    return putMutations(mutations, command, false, options).ack().rows();
   }
 
   /**
@@ -541,45 +587,67 @@ public final class YesnoClient implements AutoCloseable {
     return ByteBuffer.wrap(body).order(ByteOrder.LITTLE_ENDIAN).getLong();
   }
 
-  private IngestAck putMutations(
-      Iterable<Mutation> mutations, byte[] command, CallOption... options) {
+  private ConditionalAck putMutations(
+      Iterable<Mutation> mutations, byte[] command, boolean allowTakes, CallOption... options) {
     ensureOpen();
-    Objects.requireNonNull(mutations, "mutations");
-    Iterator<Mutation> iterator = mutations.iterator();
-    AckListener acknowledgements = new AckListener();
+    // Read once before opening DoPut. A late take or an iterator failure must never
+    // leave a prefix on the server, including when the caller is staging a transaction.
+    List<Mutation> rows = new ArrayList<>();
+    Map<Long, Long> takes = new HashMap<>();
+    for (Mutation mutation : mutations) {
+      Objects.requireNonNull(mutation, "mutation");
+      if (mutation.op() == Mutation.OP_TAKE_FIRST_ABSENT) {
+        if (!allowTakes) {
+          throw new IllegalArgumentException("a take requires applyConditional");
+        }
+        takes.put((long) rows.size(), mutation.count());
+      }
+      rows.add(mutation);
+    }
+    Iterator<Mutation> iterator = rows.iterator();
+    AckListener acknowledgements = new AckListener(!takes.isEmpty());
     long sent = 0;
 
-    try (VectorSchemaRoot root =
-        VectorSchemaRoot.of(
-            new UInt8Vector(KEY_FIELD, allocator),
-            new UInt8Vector(LO_FIELD, allocator),
-            new UInt8Vector(HI_FIELD, allocator),
-            new UInt1Vector(OP_FIELD, allocator))) {
+    // Preserve the four-column schema whenever no take was requested.
+    Schema schema = new Schema(takes.isEmpty()
+        ? List.of(KEY_FIELD, LO_FIELD, HI_FIELD, OP_FIELD)
+        : List.of(KEY_FIELD, LO_FIELD, HI_FIELD, OP_FIELD, COUNT_FIELD, ALSO_FIELD));
+    try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
       UInt8Vector keys = (UInt8Vector) root.getVector("key");
       UInt8Vector lo = (UInt8Vector) root.getVector("lo");
       UInt8Vector hi = (UInt8Vector) root.getVector("hi");
       UInt1Vector op = (UInt1Vector) root.getVector("op");
-      keys.allocateNew(BATCH_ROWS);
-      lo.allocateNew(BATCH_ROWS);
-      hi.allocateNew(BATCH_ROWS);
-      op.allocateNew(BATCH_ROWS);
+      UInt8Vector counts = (UInt8Vector) root.getVector("count");
+      UInt8Vector mirrors = (UInt8Vector) root.getVector("also");
+      for (var vector : root.getFieldVectors()) {
+        vector.setInitialCapacity(BATCH_ROWS);
+      }
+      root.allocateNew();
       FlightClient.ClientStreamListener writer =
           flight.startPut(FlightDescriptor.command(command), root, acknowledgements, options);
       try {
         while (iterator.hasNext()) {
           int row = 0;
           while (row < BATCH_ROWS && iterator.hasNext()) {
-            Mutation mutation = Objects.requireNonNull(iterator.next(), "mutation");
+            Mutation mutation = iterator.next();
+            if (!takes.isEmpty()) {
+              if (mutation.count() == 0) {
+                counts.setNull(row);
+              } else {
+                counts.set(row, mutation.count());
+              }
+              if (mutation.also() == null) {
+                mirrors.setNull(row);
+              } else {
+                mirrors.set(row, mutation.also());
+              }
+            }
             keys.set(row, mutation.key());
             lo.set(row, mutation.lo());
             hi.set(row, mutation.hi());
             op.set(row, mutation.op());
             row++;
           }
-          keys.setValueCount(row);
-          lo.setValueCount(row);
-          hi.setValueCount(row);
-          op.setValueCount(row);
           root.setRowCount(row);
           writer.putNext();
           sent = Math.addExact(sent, row);
@@ -597,7 +665,33 @@ public final class YesnoClient implements AutoCloseable {
       throw new IllegalStateException(
           "yesnodb acknowledged " + acknowledged.rows() + " of " + sent + " mutations");
     }
-    return acknowledged;
+    return new ConditionalAck(acknowledged, decodeTaken(acknowledgements.tail, takes));
+  }
+
+  // Each section is a u32 row index and u32 count followed by that many u64 ordinals.
+  static Map<Long, List<Long>> decodeTaken(byte[] tail, Map<Long, Long> requested) {
+    ByteBuffer data = ByteBuffer.wrap(tail).order(ByteOrder.LITTLE_ENDIAN);
+    Map<Long, List<Long>> result = new HashMap<>();
+    while (data.hasRemaining()) {
+      if (data.remaining() < 8) {
+        throw new IllegalStateException("truncated take header");
+      }
+      long row = Integer.toUnsignedLong(data.getInt());
+      long count = Integer.toUnsignedLong(data.getInt());
+      if (requested.getOrDefault(row, -1L) != count || result.containsKey(row)
+          || count > data.remaining() / Long.BYTES) {
+        throw new IllegalStateException("invalid take acknowledgement for row " + row);
+      }
+      List<Long> ordinals = new ArrayList<>((int) count);
+      for (long i = 0; i < count; i++) {
+        ordinals.add(data.getLong());
+      }
+      result.put(row, List.copyOf(ordinals));
+    }
+    if (result.size() != requested.size()) {
+      throw new IllegalStateException("missing take acknowledgement");
+    }
+    return Map.copyOf(result);
   }
 
   private static ServerStats decodeStats(byte[] body) {
@@ -676,9 +770,19 @@ public final class YesnoClient implements AutoCloseable {
     private volatile boolean hasAcknowledgement;
     private volatile long acknowledgement;
     private volatile long commitVersion;
+    private final boolean allowTakes;
+    private byte[] tail = new byte[0];
+
+    AckListener() {
+      this(false);
+    }
+
+    AckListener(boolean allowTakes) {
+      this.allowTakes = allowTakes;
+    }
 
     /**
-     * Decodes the ingest acknowledgement, which is eight or sixteen bytes.
+     * Decodes the ingest acknowledgement and copies any take results after the version.
      *
      * <p>It carried eight -- the row count alone -- until 2026-09-12, when the commit version was
      * appended. Both widths are accepted so a current client keeps working against a server that
@@ -689,7 +793,8 @@ public final class YesnoClient implements AutoCloseable {
     public void onNext(PutResult result) {
       ArrowBuf metadata = result.getApplicationMetadata();
       long width = metadata == null ? -1 : metadata.readableBytes();
-      if (width != Long.BYTES && width != 2 * Long.BYTES) {
+      if (width != Long.BYTES && width != 2 * Long.BYTES
+          && !(allowTakes && width > 16 && width <= Integer.MAX_VALUE)) {
         failure =
             new IllegalStateException(
                 "yesnodb ingest acknowledgement must contain 8 or 16 bytes, got " + width);
@@ -697,7 +802,11 @@ public final class YesnoClient implements AutoCloseable {
       }
       long offset = metadata.readerIndex();
       acknowledgement = readLittleEndianLong(metadata, offset);
-      commitVersion = width == 2 * Long.BYTES ? readLittleEndianLong(metadata, offset + Long.BYTES) : 0;
+      commitVersion = width >= 16 ? readLittleEndianLong(metadata, offset + Long.BYTES) : 0;
+      if (width > 16) {
+        tail = new byte[(int) width - 16];
+        metadata.getBytes(offset + 16, tail);
+      }
       hasAcknowledgement = true;
     }
 
@@ -762,4 +871,7 @@ public final class YesnoClient implements AutoCloseable {
    * zero: that is the empty database, and no commit is assigned it.
    */
   public record IngestAck(long rows, long version) {}
+
+  /** Commit acknowledgement and each take's chosen ordinals by zero-based input row. */
+  public record ConditionalAck(IngestAck ack, Map<Long, List<Long>> taken) {}
 }

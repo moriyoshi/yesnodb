@@ -72,18 +72,16 @@ Known limitations relevant to deployment:
   while the running configuration stays in place.
 - A Flight ticket is leased for a bounded interval, after which checkpointing
   may discard its version and the client must request a new ticket.
-- Reads are consistent snapshots but not linearizable. A write acknowledged by
-  the leader is not automatically visible to that client's next read: the
-  visible watermark advances over a consecutive prefix, so a commit that
-  resolves while an earlier one is still pending returns a version the database
-  does not yet show. A client that needs to read its own write must ask for it —
-  an ingest reports the version it committed at, and a read can be bound to that
-  version, which waits briefly rather than failing. Reads that do not ask see
-  whatever the watermark has reached.
-- Point and mixed mutations carry no durable idempotency key. Every individual
-  set operation is idempotent in isolation, so a retry is safe only when
-  nothing conflicting interleaves; a retried insert after another client's
-  delete restores the deleted ordinal and reports success. A Flight write
+- A successful commit on the leader waits for its version to become visible.
+  A new snapshot on that leader can see the write. An existing ticket still
+  reads its pinned version, and an asynchronous standby may lag. For a
+  repeatable read across endpoints, request the exact version returned in the
+  ingest acknowledgement. The server waits briefly if it has yet to reach
+  that version.
+- Point and mixed mutations carry no durable idempotency key. A retry of
+  `take_first_absent` can select a second set of ordinals. Even ordinary
+  inserts can conflict with intervening writes. Retrying an insert after
+  another client deletes the ordinal restores it and reports success. A Flight write
   transaction remembers recent commit outcomes only while that server process
   remains alive.
 - Conditional writes are per ordinal: a batch can require an ordinal to be
@@ -91,8 +89,8 @@ Known limitations relevant to deployment:
   `take_first_absent` ), and fails as a whole if any requirement does not hold.
   There is no compare-and-set on a version, so a read-modify-write whose
   decision is not expressible as membership can still lose a concurrent update
-  with no error on either side. Of the clients, the Go and Rust clients can
-  send conditional operations so far.
+  with no error on either side. The Go, Rust, Python and Java Flight clients
+  support conditional writes.
 - Snapshot eviction can occur to enforce the configured space-amplification
   policy.
 - PostgreSQL integration has the consistency and recovery limitations above.

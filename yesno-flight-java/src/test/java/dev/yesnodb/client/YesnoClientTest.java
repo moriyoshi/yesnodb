@@ -16,7 +16,9 @@ import java.util.NavigableSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListSet;
 import org.apache.arrow.flight.Action;
+import org.apache.arrow.flight.CallStatus;
 import org.apache.arrow.flight.Criteria;
+import org.apache.arrow.flight.ErrorFlightMetadata;
 import org.apache.arrow.flight.FlightDescriptor;
 import org.apache.arrow.flight.FlightEndpoint;
 import org.apache.arrow.flight.FlightInfo;
@@ -436,5 +438,51 @@ class YesnoClientTest {
     assertEquals(new Mutation(1, 2, 2, Mutation.OP_INSERT), Mutation.insert(1, 2));
     assertEquals(new Mutation(7, 0, 0, Mutation.OP_DELETE_KEY), Mutation.deleteKey(7));
     assertEquals(new Mutation(1, 5, 9, Mutation.OP_INSERT_RANGE), Mutation.insertRange(1, 5, 9));
+  }
+
+  @Test
+  void conditionalRowsHavePointBoundsOrAnUnsignedTakeCount() {
+    assertEquals(new Mutation(1, 2, 2, (byte) 5), Mutation.insertIfAbsent(1, 2));
+    assertEquals(new Mutation(1, 2, 2, (byte) 6), Mutation.removeIfPresent(1, 2));
+    assertEquals(new Mutation(1, 2, 9, (byte) 7, 2, 0L),
+        Mutation.takeFirstAbsentInto(1, 2, 9, 2, 0));
+    assertEquals(new Mutation(1, 2, -2L, (byte) 7, 0xffff_ffffL, null),
+        Mutation.takeFirstAbsent(1, 2, -2L, 0xffff_ffffL));
+    for (byte op : new byte[] {Mutation.OP_INSERT_IF_ABSENT, Mutation.OP_REMOVE_IF_PRESENT}) {
+      assertThrows(IllegalArgumentException.class, () -> new Mutation(1, 2, 3, op));
+      assertThrows(IllegalArgumentException.class, () -> new Mutation(1, 2, 2, op, 0, 7L));
+    }
+    assertThrows(IllegalArgumentException.class, () -> Mutation.takeFirstAbsent(1, 0, 3, 0));
+    assertThrows(IllegalArgumentException.class, () -> Mutation.takeFirstAbsent(1, 0, 3, 1L << 32));
+    assertThrows(IllegalArgumentException.class, () -> Mutation.takeFirstAbsent(1, 3, 2, 1));
+    assertThrows(IllegalArgumentException.class, () -> Mutation.takeFirstAbsent(1, 0, -1L, 1));
+  }
+
+  @Test
+  void takeResultsMustMatchEachRequestExactlyOnce() {
+    byte[] tail = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
+        .putInt(2).putInt(2).putLong(3).putLong(-2L).array();
+    Map<Long, Long> requests = Map.of(2L, 2L);
+    assertEquals(Map.of(2L, List.of(3L, -2L)), YesnoClient.decodeTaken(tail, requests));
+    for (int end = 0; end < tail.length; end++) {
+      byte[] shortTail = Arrays.copyOf(tail, end);
+      assertThrows(IllegalStateException.class, () -> YesnoClient.decodeTaken(shortTail, requests));
+    }
+    byte[] duplicate = ByteBuffer.allocate(48).put(tail).put(tail).array();
+    assertThrows(IllegalStateException.class, () -> YesnoClient.decodeTaken(duplicate, requests));
+    assertThrows(IllegalStateException.class, () -> YesnoClient.decodeTaken(tail, Map.of(1L, 2L)));
+    assertThrows(IllegalStateException.class, () -> YesnoClient.decodeTaken(tail, Map.of(2L, 3L)));
+  }
+
+  @Test
+  void failedRowsComeFromTheBinaryTrailerOnly() {
+    CallStatus status = CallStatus.INVALID_ARGUMENT.withDescription("failed rows 1 and 4");
+    assertTrue(YesnoClient.failedRows(status.toRuntimeException()).isEmpty());
+    ErrorFlightMetadata metadata = new ErrorFlightMetadata();
+    metadata.insert("yesno-failed-rows-bin", new byte[] {1, 0});
+    assertTrue(YesnoClient.failedRows(status.withMetadata(metadata).toRuntimeException()).isEmpty());
+    metadata.insert("yesno-failed-rows-bin", new byte[] {0, 0, 0, 0, 0, 1, 0, 0});
+    assertEquals(List.of(0L, 256L),
+        YesnoClient.failedRows(status.withMetadata(metadata).toRuntimeException()));
   }
 }
