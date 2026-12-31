@@ -281,6 +281,8 @@ jobs:
         # nothing, since that feature contributes no tests at all.
         run: |
           cargo test -p yesno-tantivy --features flight
+          cargo test -p yesno-object --features wal
+          ./scripts/gate-redis.sh
           # Same class, found again on 2026-09-22 while enabling the fused
           # bitmap-DAG generator on x86_64: `yesno-core/src/jit.rs` is
           # `#[cfg( feature = "jit" )]` and `jit` is off by default, so its five

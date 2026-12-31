@@ -1,0 +1,30 @@
+[package]
+name = "yesno-blob"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Append-only byte streams with a transactional KV tail and immutable object segments"
+publish = false
+
+[features]
+redis = ["dep:redis", "dep:rustls"]
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
+redis = { version = "0.27.6", default-features = false, features = ["tokio-rustls-comp"], optional = true }
+futures = "0.3"
+async-trait = "0.1"
+uuid = { version = "1", features = ["v4"] }
+object_store = { version = "0.13.2", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror.workspace = true
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "sync"] }
+
+[dev-dependencies]
+yesno-core.workspace = true
+tokio = { version = "1", features = ["macros"] }

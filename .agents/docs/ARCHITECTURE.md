@@ -185,6 +185,25 @@ yesno/
       fuzz_targets/
         decode_container.rs     # decode must Err or validate, never panic
         roaring_import.rs       # the whole-file import boundary
+  yesno-blob/                   # independent append-only WAL storage prototype
+    src/
+      lib.rs                    # fenced byte streams, object handoff, retention, forks and deletion
+      direct.rs                 # immutable WAL objects and caller-published directory
+      kv.rs                     # CAS baseline, optional transactions and sync receipts
+      redis_kv.rs               # optional standalone Redis and single-Region MemoryDB adapter
+      transactional.rs          # binary KV tail staged with its owning root
+  yesno-object/                 # shared read-only generations and optional remote WAL
+    src/
+      lib.rs                    # logical chunk publication and conditional HEAD
+      manifest.rs               # paged chunk directory, edits and validation
+      changes.rs                # chunks changed since the last publication
+      reader.rs                 # pinned views, manual and time-based refresh
+      cache.rs                  # bounded immutable payload cache
+      gc.rs                     # barrier and deferred shared-snapshot sweep
+      wal.rs                    # optional multi-shard WAL commit and recovery
+      wal/group.rs              # bounded FIFO grouping and publication barriers
+      wal/base.rs               # sparse native recovery images and WAL trim
+      wal/gc.rs                 # root-fenced sweep of retired recovery objects
   yesno-platform/               # the operating-system calls yesno-core needs and std does
                                 #   not offer, behind a safe interface: the page store's
                                 #   file ( positional write, growth, hole punch, and the

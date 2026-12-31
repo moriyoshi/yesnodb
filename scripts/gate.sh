@@ -334,6 +334,12 @@ step "tests behind off-by-default features"
 # test everywhere to gain nothing, since that feature gates instrumentation and
 # contributes no tests at all.
 check cargo test -p yesno-tantivy --features flight
+check cargo test -p yesno-object --features wal
+if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
+    check ./scripts/gate-redis.sh
+else
+    host_skips+=("gate-redis")
+fi
 # The same class, found again on 2026-09-22 while enabling the fused bitmap-DAG
 # generator on x86_64: `yesno-core/src/jit.rs` is `#[cfg( feature = "jit" )]`
 # and `jit` is off by default, so its five tests -- including the property test

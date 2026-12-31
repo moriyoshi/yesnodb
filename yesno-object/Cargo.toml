@@ -1,0 +1,33 @@
+[package]
+name = "yesno-object"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Single-writer shared snapshots for yesno on object storage"
+publish = false
+
+[features]
+redis = ["wal", "yesno-blob/redis"]
+wal = ["dep:yesno-blob", "dep:tempfile"]
+
+[dependencies]
+bytes = "1"
+futures = "0.3"
+lru = "0.18"
+yesno-core.workspace = true
+yesno-blob = { path = "../yesno-blob", optional = true }
+object_store = { version = "0.13.2", features = ["aws"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror.workspace = true
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+uuid = { version = "1", features = ["v4"] }
+tempfile = { version = "3", optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+async-trait = "0.1"
+tokio = { version = "1", features = ["test-util"] }
