@@ -228,6 +228,7 @@ resource "aws_instance" "runner" {
   depends_on = [
     aws_iam_role_policy.ebs,
     aws_iam_role_policy.runner_ecs,
+    aws_iam_role_policy.runner_object,
     aws_iam_role_policy_attachment.ecr,
     aws_iam_role_policy_attachment.ssm,
   ]

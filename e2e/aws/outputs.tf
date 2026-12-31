@@ -154,3 +154,25 @@ output "eks_operator_role_arn" {
 output "operator_kubeconfig_path" {
   value = local.operator_kubeconfig_path
 }
+
+# The shared object storage arm. Null when `var.object` is false, like the EKS
+# outputs, and `gate.py` reads none of these unless the arm is on.
+
+output "object_cluster" {
+  value = one(aws_memorydb_cluster.object[*].name)
+}
+
+output "object_shard" {
+  value = one([for c in aws_memorydb_cluster.object : one(c.shards[*].name)])
+}
+
+output "object_url" {
+  value = one([
+    for c in aws_memorydb_cluster.object :
+    "rediss://${c.cluster_endpoint[0].address}:${c.cluster_endpoint[0].port}"
+  ])
+}
+
+output "object_bucket" {
+  value = one(aws_s3_bucket.object[*].bucket)
+}

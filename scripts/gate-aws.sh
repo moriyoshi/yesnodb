@@ -23,7 +23,12 @@
 # built. A run with it set is not a run of this gate: it advances neither of
 # TODO.md's live Kubernetes items, and it must not become a CI default.
 #
-# YESNO_AWS_ONLY=local|ecs|eks|operator runs that one arm and skips the
+# YESNO_AWS_OBJECT=0 skips the shared object storage arm and with it the
+# MemoryDB cluster and the S3 bucket. That arm forces one MemoryDB failover, of
+# which AWS allows an account five in 24 hours. To run it alone without paying
+# for an EKS cluster, set YESNO_AWS_ONLY=object and YESNO_AWS_EKS=0 together.
+#
+# YESNO_AWS_ONLY=local|ecs|eks|operator|object runs that one arm and skips the
 # others. The stack, the image and the runner are still built in full -- what it
 # buys back is the roughly twelve minutes the passing arms take to re-prove
 # themselves while another is being debugged. `YESNO_AWS_ONLY=eks` is the fast
@@ -83,7 +88,11 @@ destroy() {
     #
     # The script is a no-op on a run the harness already destroyed, which is the
     # common case: this trap fires on every exit, successful or not.
-    if ! scripts/gate-aws-destroy.sh "$run_id"; then
+    #
+    # Without YESNO_AWS_STATE_DIR, which that script takes as the sign of a
+    # live run. Inheriting it made the script see itself and refuse every time,
+    # so this backstop never destroyed anything until 2026-12-31.
+    if ! env -u YESNO_AWS_STATE_DIR scripts/gate-aws-destroy.sh "$run_id"; then
         echo "gate-aws: run $run_id is STILL STANDING and bills until removed." >&2
         echo "gate-aws: restore credentials, then run:" >&2
         echo "gate-aws:   scripts/gate-aws-destroy.sh $run_id" >&2

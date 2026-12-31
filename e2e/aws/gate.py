@@ -14,7 +14,8 @@
 # The behavioural oracles are e2e/aws/ebs.py, e2e/aws/deferred_ecs.py and
 # e2e/aws/deferred_eks.py -- local materialization and both deferred
 # materializers -- running one after another on the instance this file
-# provisions. What is asserted here is the delivery of them.
+# provisions. What is asserted here is the delivery of them. The object storage
+# arm is the exception: its oracles are yesno-object's own Rust fixtures.
 
 SOURCE_MOUNT = "/mnt/yesno-source"
 SNAPSHOT_MOUNT = "/mnt/yesno-snapshots"
@@ -51,6 +52,14 @@ OPERATOR_SCENARIO = "e2e/aws/operator.py"
 # create and attach -- and for one restart, because the configuration changes
 # the moment those volumes become known.
 OPERATOR_SECONDS = 2400
+# The shared object storage arm. Its writer keeps committing until the managed
+# failover reaches it, and the successor then waits for the cluster to accept
+# connections again, so both waits are bounded inside this.
+OBJECT_SECONDS = 2700
+OBJECT_WRITE_SECONDS = 900
+OBJECT_REOPEN_SECONDS = 600
+OBJECT_SOAK_SECONDS = 120
+OBJECT_FIXTURES = ["s3_object_writer", "s3_sustained_writer", "memorydb_group_takeover", "before_restart", "after_restart"]
 # The installer account the bootstrap creates in `kube-system` and the operator
 # arm authenticates as. Named here because nothing in the stack refers to it.
 OPERATOR_INSTALLER = "yesno-operator-installer"
@@ -294,6 +303,87 @@ docker run $common \\
     "$harness" --timeout "$timeout" "$scenario"
 """
 
+
+# The fixtures are yesno-object's own ignored tests, built into the image. The
+# failover is requested from the host, because the container under test has no
+# business holding the AWS CLI, and because it has to land while the first
+# container is still writing.
+OBJECT_BODY = """
+docker pull "$image"
+results=$(mktemp -d /var/tmp/yesno-object.XXXXXX)
+writer=
+cleanup() {
+    docker rm -f yesno-object-before_restart >/dev/null 2>&1 || true
+    if [ "$keep" = "1" ]; then
+        echo "gate-aws: YESNO_AWS_KEEP=1; fixture logs are in $results"
+        return
+    fi
+    rm -rf "$results"
+}
+trap cleanup EXIT
+
+# A filter that matches no test also exits zero, so require one real pass.
+fixture() {
+    status=0
+    docker run --name "yesno-object-$1" $common \\
+        --mount "type=bind,source=$results,target=/results" \\
+        "$image" "$2" "$1" --ignored --exact --nocapture \\
+        >"$results/$1.log" 2>&1 || status=$?
+    # Bounded, because Systems Manager truncates long output and the markers
+    # below must survive a long reopening trace.
+    tail -n 40 "$results/$1.log" | cut -c1-400
+    if [ "$status" -ne 0 ] || ! grep -q 'test result: ok. 1 passed' "$results/$1.log"; then
+        echo "gate-aws: fixture $1 failed with status $status" >&2
+        return 1
+    fi
+    echo "yesno-fixture=$1"
+}
+
+fixture s3_object_writer yesno-object-s3-test
+fixture s3_sustained_writer yesno-object-s3-test
+fixture memorydb_group_takeover yesno-object-redis-test
+
+# Fail over among established writes, not on the first one.
+fixture before_restart yesno-object-redis-test &
+writer=$!
+groups=0
+while [ "${groups:-0}" -lt 100 ]; do
+    if ! kill -0 "$writer" 2>/dev/null; then
+        wait "$writer" || true
+        echo "gate-aws: the writer stopped before the failover was requested" >&2
+        exit 1
+    fi
+    sleep 1
+    groups=$(cat "$results/ack" 2>/dev/null || true)
+done
+echo "gate-aws: requesting failover after $groups acknowledged groups"
+aws memorydb failover-shard --region "$region" --cluster-name "$cluster" \\
+    --shard-name "$shard" --output text --query Cluster.Status
+requested=$(date +%s)
+# Passes only if a group ended with an unknown outcome.
+wait "$writer"
+echo "gate-aws: writer interrupted $(( $(date +%s) - requested ))s later, after $(cat "$results/ack") groups"
+fixture after_restart yesno-object-redis-test
+echo "gate-aws: recovery verified $(( $(date +%s) - requested ))s after the request"
+
+# A dropped connection alone would satisfy the fixtures. Require MemoryDB's own
+# record that a replica was promoted.
+deadline=$(( $(date +%s) + 600 ))
+while :; do
+    events=$(aws memorydb describe-events --region "$region" --source-type cluster \\
+        --source-name "$cluster" --duration 60 --output text --query 'Events[].Message')
+    if printf '%s\\n' "$events" | tr '\\t' '\\n' | grep -i 'failover.*completed'; then
+        break
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+        printf '%s\\n' "$events" >&2
+        echo "gate-aws: MemoryDB never reported a completed failover" >&2
+        exit 1
+    fi
+    sleep 10
+done
+echo "yesno-failover=completed"
+"""
 
 # Everything the archiver needs *inside* the cluster, created with curl against
 # the Kubernetes API.
@@ -790,7 +880,7 @@ assert config["architecture"] in ("x86_64", "arm64"), config
 # set so a value that reached here unrecognised stops the run rather than
 # matching no branch and reporting a pass over nothing.
 only = config["only"]
-assert only in ("", "local", "ecs", "eks", "operator"), only
+assert only in ("", "local", "ecs", "eks", "operator", "object"), only
 # Whether to leave everything standing for a post-mortem. Passed down into
 # every runner script, because the stack is the least of it: each arm's cleanup
 # trap removes the workers, the mounts and -- for EKS -- the whole namespace,
@@ -1106,6 +1196,53 @@ elif config["eks"]:
 else:
     print("gate-aws: YESNO_AWS_EKS=0; the operator arm was not provisioned")
 
+# ---------------------------------------------------------------------------
+# The shared object storage arm. Real S3 for snapshots and recovery images, and
+# a real MemoryDB failover in the middle of grouped WAL commits. The local Redis
+# gate promotes a replica of its own, which says nothing about AWS's durability.
+# ---------------------------------------------------------------------------
+if config["object"] and only in ("", "object"):
+    object_cluster = cloud_output("object_cluster")
+    object_bucket = cloud_output("object_bucket")
+    object_url = cloud_output("object_url")
+    assert config["run_id"] in object_cluster, object_cluster
+    assert config["run_id"] in object_bucket, object_bucket
+    assert object_url.startswith("rediss://"), object_url
+    object_flags = env_flags({
+        "AWS_REGION": config["region"],
+        "YESNO_REDIS_MODE": "memorydb",
+        "YESNO_TEST_ACKS": "/results/ack",
+        "YESNO_TEST_MEMORYDB": object_url,
+        "YESNO_TEST_NAMESPACE": config["run_id"],
+        "YESNO_TEST_REOPEN_SECS": str(OBJECT_REOPEN_SECONDS),
+        "YESNO_TEST_S3_BUCKET": object_bucket,
+        "YESNO_TEST_SOAK_SECS": str(OBJECT_SOAK_SECONDS),
+        "YESNO_TEST_WRITE_SECS": str(OBJECT_WRITE_SECONDS),
+    })
+    object_names = {
+        "cluster": object_cluster,
+        "image": image,
+        "keep": keep,
+        "region": config["region"],
+        "shard": cloud_output("object_shard"),
+    }
+    object_common = "common='--rm --network host " + " ".join(object_flags) + "'\n"
+    result = cloud_run(instance, prologue(object_names) + object_common + OBJECT_BODY, OBJECT_SECONDS)
+    print(result["stdout"])
+    print(result["stderr"])
+    assert result["status"] == "Success", result
+    assert result["exit_code"] == 0, result
+    passed = []
+    for line in result["stdout"].split("\n"):
+        if line.startswith("yesno-fixture="):
+            passed.append(line[len("yesno-fixture="):].strip())
+    assert passed == OBJECT_FIXTURES, result
+    assert "yesno-failover=completed" in result["stdout"], result
+elif config["object"]:
+    print("gate-aws: YESNO_AWS_ONLY=" + only + "; the shared object storage arm was not run")
+else:
+    print("gate-aws: YESNO_AWS_OBJECT=0; the shared object storage arm was not provisioned")
+
 # Said out loud at the end, where it is read, because a passing gate that ran
 # one arm must not look like a passing gate. TODO.md's live-gate item is
 # advanced by neither of these.
@@ -1113,6 +1250,8 @@ if only != "":
     print("gate-aws: PARTIAL RUN -- YESNO_AWS_ONLY=" + only + " ran that arm and no other")
 if not config["eks"]:
     print("gate-aws: PARTIAL RUN -- YESNO_AWS_EKS=0 left the EKS arm unprovisioned")
+if not config["object"]:
+    print("gate-aws: PARTIAL RUN -- YESNO_AWS_OBJECT=0 left the object storage arm unprovisioned")
 
 if keep == "1":
     # Said in full, because a retained run bills until someone acts and every

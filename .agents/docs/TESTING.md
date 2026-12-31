@@ -1032,6 +1032,20 @@ the `yesno` queries must return exactly IDs 1, 3 and 5 and IDs 3 and 4.
 Checking only a count or an empty result would not prove that coordinator
 resolution reached the numeric filter.
 
+### The shared object storage arm of the AWS gate
+
+`YESNO_AWS_ONLY=object` runs `yesno-object`'s own ignored fixtures on the
+runner, against real S3 and a MemoryDB cluster that `e2e/aws/object.tf` creates.
+There is no Monty scenario on the far side: the image carries the crate's test
+executables, and `OBJECT_BODY` in `gate.py` runs them, forces one MemoryDB
+failover while a writer is committing, and requires MemoryDB's own event log to
+report it. `gate.py` requires the exact list of fixtures, each with one passing
+test, because a filter that matches nothing also exits zero.
+
+The arm is on by default. `YESNO_AWS_OBJECT=0` leaves out the cluster and the
+bucket. It needs no EKS cluster, so `YESNO_AWS_EKS=0 YESNO_AWS_ONLY=object` is
+the fast loop. AWS allows five forced failovers in 24 hours.
+
 ---
 
 ## 11. What this layer cannot do

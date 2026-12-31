@@ -41,6 +41,12 @@ variable "eks" {
   default     = true
 }
 
+variable "object" {
+  description = "Provision MemoryDB and S3 for the shared object storage arm; scripts/gate-aws.sh passes YESNO_AWS_OBJECT through."
+  type        = bool
+  default     = true
+}
+
 variable "source_volume_gib" {
   description = "Size of the whole-volume ext4 EBS source fixture."
   type        = number

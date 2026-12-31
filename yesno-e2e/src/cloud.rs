@@ -172,6 +172,7 @@ impl World {
                     // it rather than deciding it, because the stack and the
                     // wrapper's destroy have to agree with whatever it says.
                     ("eks", MontyObject::Bool(run.eks)),
+                    ("object", MontyObject::Bool(run.object)),
                     ("only", MontyObject::String(run.only.clone())),
                     // The scenario has to see this, not just `Drop`. Keeping
                     // the Terraform stack is worth little on its own: the
@@ -344,6 +345,10 @@ struct Run {
     /// for a developer iterating on something else, and buys back the fifteen
     /// minutes a cluster takes to create and the ten it takes to destroy.
     eks: bool,
+    /// Whether this run provisions MemoryDB and S3 for the shared object
+    /// storage arm. Default on, for the same reason as `eks`.
+    /// `YESNO_AWS_OBJECT=0` turns it off.
+    object: bool,
     /// Which single arm to run, or empty for all of them.
     ///
     /// This one *reduces* coverage, unlike `eks`, so it is validated rather
@@ -423,7 +428,8 @@ impl Run {
         // turns the arm off, so a typo leaves the gate testing more rather than
         // silently less.
         let eks = env::var("YESNO_AWS_EKS").ok().as_deref() != Some("0");
-        let only = check_only(env::var("YESNO_AWS_ONLY").unwrap_or_default(), eks)?;
+        let object = env::var("YESNO_AWS_OBJECT").ok().as_deref() != Some("0");
+        let only = check_only(env::var("YESNO_AWS_ONLY").unwrap_or_default(), eks, object)?;
 
         let run = Self {
             data_dir: state_dir.join("terraform"),
@@ -434,6 +440,7 @@ impl Run {
                 .filter(|value| !value.is_empty()),
             keep: env::var("YESNO_AWS_KEEP").is_ok_and(|value| value == "1"),
             eks,
+            object,
             only,
             state_dir,
             workspace,
@@ -463,6 +470,7 @@ impl Run {
         let _ = writeln!(body, "run_id        = {}", tf_string(&self.run_id));
         let _ = writeln!(body, "architecture  = {}", tf_string(&self.architecture));
         let _ = writeln!(body, "eks           = {}", self.eks);
+        let _ = writeln!(body, "object        = {}", self.object);
         if let Some(instance_type) = &self.instance_type {
             let _ = writeln!(body, "instance_type = {}", tf_string(instance_type));
         }
@@ -973,9 +981,9 @@ fn json_string(value: &str) -> String {
 /// green having tested no arm at all, which is the one outcome a gate must
 /// never produce. `YESNO_AWS_EKS` can afford to be lenient because a typo there
 /// leaves the gate testing *more*.
-const ARMS: [&str; 4] = ["local", "ecs", "eks", "operator"];
+const ARMS: [&str; 5] = ["local", "ecs", "eks", "operator", "object"];
 
-fn check_only(only: String, eks: bool) -> Result<String> {
+fn check_only(only: String, eks: bool, object: bool) -> Result<String> {
     if !only.is_empty() && !ARMS.contains(&only.as_str()) {
         return Err(format!(
             "YESNO_AWS_ONLY={only:?} names no arm; use one of {} or leave it unset for all",
@@ -991,6 +999,12 @@ fn check_only(only: String, eks: bool) -> Result<String> {
         return Err(format!(
             "YESNO_AWS_ONLY={only} needs the EKS cluster; YESNO_AWS_EKS=0 turns it off"
         ));
+    }
+    if only == "object" && !object {
+        return Err(
+            "YESNO_AWS_ONLY=object needs MemoryDB and S3; YESNO_AWS_OBJECT=0 turns them off"
+                .to_owned(),
+        );
     }
     Ok(only)
 }
@@ -1190,6 +1204,7 @@ mod tests {
             var_file: PathBuf::from("/state/gate.tfvars"),
             keep: false,
             eks: true,
+            object: true,
             only: String::new(),
             // Never true in a unit test: `Drop` would run `terraform destroy`.
             applied: false,
@@ -1213,9 +1228,12 @@ mod tests {
             let mut run = run();
             run.var_file = dir.path().join(format!("gate-{eks}.tfvars"));
             run.eks = eks;
+            run.object = !eks;
             run.write_var_file().expect("write the variables file");
             let body = std::fs::read_to_string(&run.var_file).expect("read it back");
             assert!(body.lines().any(|line| line == expected), "{body}");
+            let object = format!("object        = {}", !eks);
+            assert!(body.lines().any(|line| line == object), "{body}");
             // Every other value is a quoted string, and the architecture is the
             // one the wrapper's destroy has to agree with.
             assert!(body.contains("architecture  = \"arm64\""), "{body}");
@@ -1460,6 +1478,37 @@ mod tests {
         );
         assert_eq!(check_only("ecs".to_owned(), false), Ok("ecs".to_owned()));
         assert_eq!(check_only(String::new(), false), Ok(String::new()));
+        // The object arm has its own switch and does not need the cluster.
+        assert!(super::check_only("object".to_owned(), true, false).is_err());
+        assert_eq!(
+            super::check_only("object".to_owned(), false, true),
+            Ok("object".to_owned())
+        );
+    }
+
+    /// The EKS switch alone, with the object arm provisioned.
+    fn check_only(only: String, eks: bool) -> Result<String> {
+        super::check_only(only, eks, true)
+    }
+
+    /// Every output the gate names literally is declared by the stack. A
+    /// missing one would fail only after the stack is standing and billing.
+    #[test]
+    fn every_output_the_gate_reads_is_declared_by_the_stack() {
+        let outputs = include_str!("../../e2e/aws/outputs.tf");
+        let gate = include_str!("../../e2e/aws/gate.py");
+        let names: Vec<&str> = gate
+            .split("cloud_output(\"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        assert!(names.contains(&"object_url"), "{names:?}");
+        for name in names {
+            assert!(
+                outputs.contains(&format!("output \"{name}\"")),
+                "gate.py reads `{name}`, which e2e/aws/outputs.tf does not declare"
+            );
+        }
     }
 
     /// Every name the operator arm's far side requires is filled here.

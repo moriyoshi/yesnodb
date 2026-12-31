@@ -43,6 +43,16 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
        target/release/yesno-snapshot-stage \
        target/release/yesno-archive \
        /out/
+# The shared object storage arm runs the crate's own live fixtures rather than
+# a copy of them. A test executable's name carries a hash, so ask cargo for it.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/workspace/target \
+    cargo test --locked --release -p yesno-object --features redis \
+      --test redis --test s3 --no-run --message-format=json > /tmp/tests.json && \
+    for name in redis s3; do \
+      cp "$(sed -n "/\"name\":\"$name\"/s/.*\"executable\":\"\([^\"]*\)\".*/\1/p" /tmp/tests.json)" \
+        "/out/yesno-object-$name-test" || exit 1; \
+    done
 
 # Pinned by digest, like the all-in-one image's copy. The operator arm drives a
 # cluster it did not create, so `kubectl` is the harness's only client; the two
@@ -77,7 +87,8 @@ RUN apt-get update && \
 COPY --from=build /out/yesno-e2e /out/yesno-aws-cleanup \
     /out/yesnod /out/yesno /out/yesnoctl /out/yesno-operator \
     /out/yesno-snapshot-agent \
-    /out/yesno-snapshot-stage /out/yesno-archive /usr/local/bin/
+    /out/yesno-snapshot-stage /out/yesno-archive \
+    /out/yesno-object-redis-test /out/yesno-object-s3-test /usr/local/bin/
 COPY --from=kubernetes-tools /usr/local/bin/kubectl /usr/local/bin/kubectl
 COPY e2e/aws/ebs.py /workspace/e2e/aws/ebs.py
 COPY e2e/aws/deferred_ecs.py /workspace/e2e/aws/deferred_ecs.py
