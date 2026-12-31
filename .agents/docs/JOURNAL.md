@@ -8896,3 +8896,146 @@ Cleared by targeted updates, never a bare `cargo update`:
 `MODULE.bazel.lock` was re-pinned by the copy-and-mount procedure in `.bazelrc`. A set comparison of `<repo>__<crate>-<version>` tokens between the old and new lock showed exactly the lockfile changes, in `crates`, `crates_pg17` and `crates_pg18`. A line diff is useless for this check, because it drags in every crate that merely lists a changed one as a dependency.
 
 The rescan found **32 vulnerabilities in 12 packages**. Everything left is upstream, needs a migration, or has no fixed version. `TODO.md` `the-lockfiles-carry-61-known-vulnerabilities` lists each with its path. Two of them are dev-only, and the fix for both belongs in winterbaume rather than here. Its newest `winterbaume-core` still takes `aws-config` with default features, which locks the legacy rustls 0.21 / h2 0.3 stack, and its newest `winterbaume-ec2-generated` still requires `quick-xml` ^0.37.
+
+## 2026-12-31 — Single writer and shared object-store readers
+
+Measured four synthetic workloads on d157055. All 52 sparse generations reopened and passed membership probes once standalone trailer records were included. Prefer packing live changes over shipping entire slabs. [Construction, results and independent blob WAL proposal](./LTM/swmr-object-storage.md). Remote latency remains unmeasured.
+
+## 2026-12-31 — Test plan for append-only WAL blobs
+
+Compare arbitrary reads against a byte vector across small uneven appends, offload boundaries, nonzero bases, retention and recovery cuts. Inject lost KV responses and failures around object publication. Check stale epochs, duplicate IDs, conflicting offsets, full tails and damaged objects explicitly. Check persistent reopen and verify immutable prefixes survive forks. Database commit resolution and deployed S3 throughput remain separate integration work.
+
+## 2026-12-31 — Quality gate for yesno-blob
+
+Local gate passed. Six protocol tests cover byte ranges and forks at every cut of a small uneven stream, errors around KV publication, takeover during upload, corruption, offset overflow and scanner replay across a split header. A temporary combined mutation bypassed checksums and failed CAS handling, corrupted reads and broke offset addition. All six tests failed and passed after restoration. Fixed an unused import flagged by workspace Clippy. Formatting and yesno-core tests passed. The Bazel repin and lockfile error-mode check in the E2E image reproduced the existing lock. Winterbaume smoke passed with FileKv. The engine still uses its local WAL. See TODO for distributed KV, retention and integration.
+
+## 2026-12-31 — Shared reader milestone test plan
+
+Use real snapshots and compare all loaded ordinals to in-memory sets across publication, deletion and compaction. Exercise competing writers, damage before installation, expiration, stale refreshes, concurrent readers and bounded payload caching. For writer recovery compare reopened multi-shard state after destroying the dependence on the source directory. Use the existing Winterbaume image to measure publication and reader lag. No KV access in snapshot tests. Cloud service latency remains deployment-specific.
+
+## 2026-12-31 — Quality gate for shared object storage
+
+Implemented shared immutable generations and optional remote WAL recovery as embedded libraries. Snapshot publication and reads require only object storage. The native reopen path appends EpochFence records, so comparing the reopened length directly to the original recovery cut was incorrect. Takeover accounts for these new records. Claude reviewed the milestones in pane %71. Its provider test finding was reproducible. With valid WAL state on a provider ignoring conditional updates, removing the startup KV check let a rejected takeover advance HEAD from term 1 to 2. Restoring the check preserved the original writer and the regression now verifies the provider error.
+
+Workspace Clippy with all targets and features, formatting, 1311 core tests, 22 storage integration tests and the storage doctest passed. The default snapshot build passed separately. Rustdoc with warnings denied, repository consistency scripts and the Bazel lock check passed. The S3 emulator run measured 2.80 to 2.89 seconds p99 from acknowledgment through verification. All six SIGKILL cases recovered the expected cut, including a commit whose reply never arrived. See [construction, observations and limits](./LTM/swmr-object-storage.md). Production qualification, scaling and retired WAL cleanup remain in TODO.
+
+## 2026-12-31 — Test plan for remote group commit
+
+Use storage integration tests with paused time, bounded channels and controlled root CAS pauses. Check request, byte and deadline triggers, cancellation, FIFO mutation order and barriers. Recover while a whole group is blocked before or after the commit point and compare every key to the acknowledged prefix. Exercise immutable object replay across checkpoint and takeover and fail closed on damaged data. Real provider timing needs a separate deployment.
+
+## 2026-12-31 — Quality gate for remote group commit and direct objects
+
+Local checks passed. Both remote paths use the group worker above the shard blobs. Each group is one native version and one conditional commit point across shards. See [design, Lance trade-offs and reproducible emulator run](./LTM/swmr-object-storage.md#group-commit-and-direct-object-wal). Claude reviewed the steps in pane %71. Changes from review included unique root binding, scoped direct objects, bounded concurrent reads, a queued byte budget and independent publication ownership.
+
+QG 1 passed workspace Clippy with warnings denied, formatting, 1311 core tests, 30 storage integration tests and a doctest. The default feature build, standalone blob tests, rustdoc and Bazel lock verification also passed. Standalone compilation exposed a missing Tokio sync feature. Expanded lost-response injection exposed an unresolved immutable snapshot PUT. Explicit feature selection and readback fixed both.
+
+QG 2 and 3 passed. The native transaction preserves FIFO mutation order and validates ordinals. Integration tests interrupt commits at both sides of the root on both backends and cover cancellation, takeover and failed automatic checkpoints. Forcing single-request groups failed the paused-time test at zero versus five milliseconds. Restoring grouping made it pass. These are in-process interruptions. The earlier process-kill experiment covered the ungrouped KV path.
+
+QG 4 through 7 have no new kernel, buffer, core codec or unsafe code. QG 8 and 9 passed documentation and repository checks. Scaling, real S3 qualification and safe reclamation remain in TODO.
+
+## 2026-12-31 — Test plan for generic conditional KV and Redis
+
+Exercise capability negotiation, missing versus empty keys, binary ranges, conflicts, length guards and mutations against a real disposable Redis instance. Check the persistence barrier, restart and takeover. Interrupt transactions on either side of the group commit point with a deterministic generic KV fixture and check that every previously acknowledged batch survives. Verify offload, checkpoint and recovery against the same native sets. Automatic Redis failover and cluster partitions are outside this single-primary deployment.
+
+## 2026-12-31 — Quality gate for transactional KV tails and Redis
+
+Local checks passed. Redis plugs into Kv. The optional generic transaction path appends shard suffixes and installs the root atomically. WAL recovery requires the stored capability. CAS-only adapters retain the old layout. RemoteDb::offload now takes mutable access to switch the root. Claude reviewed each step in pane %71. See [design and five-run comparison](./LTM/swmr-object-storage.md#transactional-kv-tails-and-redis).
+
+QG 1 passed workspace Clippy, formatting, 1311 core tests, 35 storage integration tests, one doctest, default snapshot tests and four dedicated Redis tests. The Docker gate killed Redis during marker writes and AOF replay recovered all acknowledged batches. This covers process loss. Disk failure, host loss and failover remain outside this evidence. The first Bazel repin used an inaccessible mount. A fresh copy with an explicit readable mount and a manifest check passed repin and error mode. Verified that the resulting lock records the current workspace manifests and Cargo.lock.
+
+QG 2 and 3 passed. Skipping receipt synchronization deliberately broke the interruption test. Restoring it passed both sides of the group commit, offload and checkpoint boundaries. Tests also cover competing clients, capability mismatch, corrupt tails, spill, partial trim and unsafe Redis policy rejection. QG 4 through 7 have no new kernel, buffer, core codec or unsafe code. QG 8 and 9 passed documentation and consistency checks. Production qualification and collection remain in TODO.
+
+## 2026-12-31 — Test plan for native Redis transactions
+
+Exercise the generic and grouped WAL fixtures on a disposable primary with scripting explicitly denied. Repeat with opt-in Lua. Check predicate conflicts, a concurrent change between WATCH and EXEC, wrong-type and oversized append rejection before any write, transaction cancellation and reuse, and failure to enter MULTI. Retain the server interruption and recovery tests. These tests cover a single primary with stable policy and ACLs.
+
+## 2026-12-31 — Quality gate for native Redis commands
+
+Local checks passed. RedisKv now defaults to WATCH, predicate checks, MULTI, writes, EXEC and WAITAOF. Lua is an explicit choice. Both modes use native atomic reads. Claude reviewed the design and implementation in pane %71. Review prompted a successful startup probe, checking QUEUED acknowledgments and a deterministic test of concurrent changes between pipelines. See [six paired measurements](./LTM/swmr-object-storage.md#native-redis-commands-and-optional-lua).
+
+QG 1 passed workspace Clippy, formatting, 1311 core tests, 35 storage integration tests, the Redis length boundary test, a doctest and 13 live Redis fixture runs. Both modes passed process loss and recovery. Native ran with scripting denied and takeover worked in both directions. QG 2 and 3 passed. Removing WATCH for mutation-only keys deliberately failed the controlled conflict test. Restoring it passed the full Redis gate. QG 4 through 7 have no new kernel, buffer, core codec or unsafe code. QG 8 and 9 passed docs and consistency checks. The single-primary operating limits and production follow-ups remain unchanged.
+
+## 2026-12-31 — Test plan for single-Region MemoryDB durability
+
+Exercise URL rejection and slot selection at the adapter boundary. A disposable cluster with CONFIG and WAITAOF forbidden must accept atomic binary transactions, reject stale predicates and preserve data on reopen. Check noeviction rejection and script failure. Keep standalone gates for accidental weakening of AOF checks. No generators needed for these protocol cases. Local tests cannot establish AWS durability or managed failover.
+
+## 2026-12-31 — MemoryDB durability mode and protocol gate
+
+Added the explicit [single-Region MemoryDB mode](./LTM/swmr-object-storage.md#single-region-amazon-memorydb). Kept standalone AOF requirements and the generic KV contract intact. Claude reviewed design, code, tests and docs in pane %71. The review caught a potential TLS initialization panic with multiple rustls providers. Respect the application provider and install ring if absent. The gate now requires one passing result per live fixture and exercises both providers together.
+
+All 15 local Redis fixture runs passed, including verified TLS, noeviction rejection, discovery, reopening and atomic transactions without CONFIG or WAITAOF. A TLS slot lookup in the disposable cluster returned 6380, correcting an initial test expectation of the plaintext port 6379. Bazel repinning and lock verification passed. No live MemoryDB endpoint was supplied. AWS takeover and failover during writes remain unqualified.
+
+## 2026-12-31 — MemoryDB writer test plan
+
+Run the public constructor against a local TLS cluster with a private hosts file, check grouped acknowledgments across shards after reconnect, verify offload and recovery from a new workspace after checkpoint, and query the object-only publication. Interrupt a continuously writing client and check every acknowledged group and the all-or-none final uncertain group. Use integration fixtures because adapter unit tests cannot detect failures in writer recovery. Live AWS validation requires a dedicated cluster.
+
+## 2026-12-31 — MemoryDB writer interruption gate
+
+The [full MemoryDB writer fixture](./LTM/swmr-object-storage.md#single-region-amazon-memorydb) passed the public constructor, authenticated discovery, takeover, hard restart and graceful promotion through a demoted seed. Recovery rejected a missing committed segment with NotFound. Restoring the object and reopening with a higher term recovered every acknowledged group. A separate reader matched all 128 keys after another checkpoint and replay. Claude reviewed the design, harness and controls in pane %71.
+
+All 20 local Redis fixtures passed in a clean gate run. The 1311 core tests, 39 storage tests including the doctest, workspace Clippy, formatting and consistency checks passed. The changes affect tests and documentation only. Local Redis uses AOF always. No AWS test endpoint was configured and sandbox SSO had expired. Live AWS durability and managed failover remain open.
+
+## 2026-12-31 — Test plan for recovery object collection and the live object storage arm
+
+Recover in all three WAL modes from only what a sweep kept, and delete each kept object in turn to show that it is needed. Pause a takeover exactly after the ownership check, where a wrong step order would delete live objects. Run marks concurrently with grouped commits and checkpoints. For the AWS arm, rehearse the exact runner script locally, since a script fault otherwise costs a provisioned stack. Include a refused failover and an expired write window as controls.
+
+## 2026-12-31 — Recovery object collection and an object storage arm in the AWS gate
+
+Claude took over as the implementer. `mark_wal` now collects retired native bases, direct segments and offloaded transactional tails. See the [safety argument](./LTM/swmr-object-storage.md#reclaiming-recovery-objects). Reversing its two steps, skipping the ownership check and omitting a base object each failed the new tests. Single-key KV streams still have no collector.
+
+The AWS gate gained an [object arm](./LTM/swmr-object-storage.md#live-aws-arm) with MemoryDB, S3 and a forced failover during grouped writes. The interruption fixtures now take a time limit and a bounded reopen, because the earlier limit of 1,024 groups could end before a managed failover arrives. The release runner image was built and the exact runner script passed locally with a stub for the two AWS CLI calls. A refused failover and an expired write window both failed it. The first attempt at the second control failed for an unrelated reason, a container name shared by two parallel rehearsals, and was repeated alone.
+
+Workspace Clippy, formatting, Terraform validation and the repository's Python consistency checks passed, as did 1311 core tests, 45 storage tests including the doctest, 12 default-feature tests, and all 20 live Redis fixtures. **No live AWS run has been made**, so MemoryDB durability, managed failover and real S3 remain unqualified.
+
+The full `yesno-e2e` library tests then found that `scripts/gate-redis.sh` spelled out the scratch directory. The earlier runs had covered only the core and storage crates. It now sources `scripts/scratch.sh`, and all 108 tests and the Redis gate pass.
+
+## 2026-12-31 — First live MemoryDB failover and S3 run
+
+With the user's approval, the object arm ran alone in the sandbox account as `yn-object-1231051154` and passed. All 270 acknowledged groups survived a managed failover, and MemoryDB's event log confirmed the promotion. See the [measurements and limits](./LTM/swmr-object-storage.md#live-aws-arm). Terraform destroyed all 41 resources, and separate queries found no remaining cluster, bucket, instance, VPC, volume, file system, repository or role.
+
+The run ended with a false warning that it was still standing. The exit trap in `gate-aws.sh` passed `YESNO_AWS_STATE_DIR` to `gate-aws-destroy.sh`, which treats that variable in any process as a live run, and so found itself. **The signal backstop had therefore refused every run**, and only the harness's own destroy worked. The trap now drops the variable. Checked against the finished run's empty state: refused before, accepted after, and still refused while another process holds the variable. An actual interrupted run was not tested.
+
+## 2026-12-31 — Publication cost follows the change
+
+A remote WAL writer now publishes only the chunks it changed, and the manifest is split into pages that readers reuse. With 128,000 chunks and one changed, a publication uploads 103 KiB instead of 23 MiB. See the [design, measurements and limits](./LTM/swmr-object-storage.md#incremental-publication). HEAD moved to format 2, and format 1 is refused. On a small database a refresh costs one more round trip than before.
+
+The new tests compare published views with the engine's own snapshot after random changes, across failed, delayed and post-takeover publications. Seven planted bugs were used as controls. Three survived the first version of the tests: dropping the record before HEAD moved, not advancing the version of a replaced key, and skipping the page digest. The tests were strengthened and now catch all seven. An earlier control run was discarded because the unmodified code failed it too, through a wrong expected count.
+
+`checkpoints.rs` read the old manifest JSON directly, so its helper now decodes the binary layout. One sweep there expects three candidates instead of two, because pages are separate objects.
+
+## 2026-12-31 — Recovery images skip holes and reuse slabs
+
+The user asked how the object backend treats punched holes. Shared checkpoints copy chunks and never see them, but WAL recovery images uploaded every slab in full, punched or not, and restoration allocated the zeros. Images now leave out trailing zeros and share unchanged slabs with the previous image. See the [rules, measurements and limits](./LTM/swmr-object-storage.md#recovery-image-reuse-and-holes). An idle checkpoint of a 112 MiB image now uploads 42 KiB.
+
+Six planted bugs each failed the `wal_gc` tests: no presence check, no length check, no digest comparison, no trimming, no reuse, and a sweep that omits a slab. The new test first failed on its own wrong expected cardinality. A benchmark run after a failed build measured the old binary and was discarded, except as a repeat of the baseline.
+
+## 2026-12-31 — Recovery images upload beside commits
+
+GroupCommit now uploads a recovery image on a separate task while commits continue. See the [design, hazards and measurements](./LTM/swmr-object-storage.md#checkpoints-beside-commits). The longest commit during an incremental checkpoint of a 112 MiB image fell from about 750 ms to 200 ms. Two hazards shaped the design: a native checkpoint inside a commit would deadlock on the engine's backup lease, and `mark_wal` would have listed unfinished uploads as garbage.
+
+New tests hold an upload halfway in all three WAL modes and then commit, publish, sweep, queue further checkpoints, shut down or take over. Eight planted bugs were used as controls. Releasing the files at the start of the upload survived at first, because the unit test never let the upload start. It now does, and all eight fail.
+
+## 2026-12-31 — Second live run, with sustained S3 load
+
+With the user's approval, the object arm ran again as `yn-object-1231073600` and passed. A new fixture commits, publishes, checkpoints, sweeps and reads at once for two minutes on S3, because the earlier ones used little data and never committed beside a checkpoint. See the [measurements and limits](./LTM/swmr-object-storage.md#second-run-with-sustained-load). The oldest commit in each refresh reached a verified read in 1.5 s at the median and 2.2 s at most. All 259 acknowledged groups survived the MemoryDB failover, but reopening took 87 s instead of 17 s, for an unknown reason. Terraform destroyed all 41 resources, and separate queries found nothing billable left.
+
+## 2026-12-31 — Stale primaries during MemoryDB reopening
+
+MemoryDB's event log shows that about 48 of the 87 seconds in the second live run came after the failover was reported complete. The adapter trusted the first node that answered, so an old primary naming itself could hold up every retry. It now asks the other nodes too, with shorter limits, and explains its failures. See the [evidence and limits](./LTM/swmr-object-storage.md#reopening-after-a-failover). Scripted nodes reproduce the defect, but nothing recorded in that run proves that it was the cause. No AWS resources were created for this.
+
+## 2026-12-31 — Third live run did not reproduce the slow reopening
+
+With the user's approval, the object arm ran as `yn-object-1231r3` and passed. All 214 acknowledged groups survived the failover, and the writer reopened after 17.5 s. The new trace shows an unreachable old primary rather than one that answers with stale data, so the suspected cause of the earlier 87 s is neither confirmed nor ruled out. See the [trace and its limits](./LTM/swmr-object-storage.md#reopening-after-a-failover). Terraform destroyed all 41 resources, and separate queries found nothing billable left.
+
+## 2026-12-31 — Parallel search for a MemoryDB primary
+
+Opening now probes named primaries and asks the other nodes at the same time, after the third live run showed tries waiting 5 s on an unreachable old primary. See [reopening after a failover](./LTM/swmr-object-storage.md#reopening-after-a-failover). Scripted nodes cover the pattern, and a serial variant fails two tests. Not run on AWS.
+
+## 2026-12-31 — Retired single-key streams, full memory and disk, and a guide
+
+- **Stream collection.** `mark_wal` now covers single-key KV writers. Segments moved from content-addressed names under a bucket-wide `wal/v1` to UUID names under the database prefix, and the commit root lists every stream that may have a record. `Kv` gained `delete`, with implementations for FileKv and ObjectKv. The stored layout of single-key streams changed; nothing was deployed. See [the argument](./LTM/swmr-object-storage.md#retired-single-key-streams). Four planted bugs were each caught.
+- **A test changed its expectation.** `handoff_survives_both_sides_of_a_failed_transaction` required a second offload of equal bytes to hit the damaged first object. Fresh names make that impossible, so it now requires the opposite, and a new test with a damaging store covers the check after upload.
+- **Redis faults.** The adapter needed no fix. The gate gained a full-memory fixture and a full-disk interruption in both write modes. See [what Redis does](./LTM/swmr-object-storage.md#full-memory-and-full-disk).
+- **Documentation.** `docs/object-storage.md` is the new human guide. README, the docs index, integrations, operations and OVERVIEW refer to it.
+- **Gates.** `scripts/gate-pg.sh` passed. `scripts/gate.sh` ran to the end with 3685 Rust tests passing and **one failed step, the Python client**. Its `.venv` predates the move of the checkout from `src/yesno` to `src/yesnodb`, so the `mypy` launcher names an interpreter that no longer exists. The client's own gate passed unchanged in a fresh environment through `UV_PROJECT_ENVIRONMENT`. The old `.venv` was left in place, so `gate.sh` keeps failing on this host until it is recreated. The Java client gate was skipped for lack of tools, and the MySQL, search, operator and filesystem gates and `--deep` were not run.
+- **Gates, later the same day.** The user approved recreating the stale `.venv` from its lockfile, and `scripts/gate.sh` then passed in full. Only the Java client gate was skipped on this host.

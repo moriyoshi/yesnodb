@@ -17,6 +17,9 @@ readiness claim.
   and advisory locking is not dependable over a network filesystem. If it
   silently does nothing, the writer can conclude that a running reader has gone
   and reuse the space it is still reading.
+- An object store cannot hold the data directory either. `yesnod` uses one only
+  for [archives](backup.md). A separate, experimental library shares snapshots
+  through [object storage](../object-storage.md) without the daemon.
 - Run one process per data directory. The database takes an exclusive file
   lock, so overlapping restarts fail deliberately.
 - **A single shard holds at most 256 GiB.** Index nodes are named by a 32-bit

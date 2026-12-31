@@ -24,6 +24,8 @@ which is why the server mirrors the struct instead of deriving on it.
 | `yesno-server` | `yesnod` + `yesno`: daemon, data CLI, TLS, auth, lifecycle, failover, and gRPC WAL replication |
 | `yesno-plugin` | the Unix-socket channel for separately running peers: the protocol, the host session engine, the Rust client, and a C ABI over that client ( `include/yesno_channel.h` ). Not the in-process `cdylib` ABI removed on 2026-09-29, which loaded foreign code into yesnod; this one is spoken from another process |
 | `yesno-server-utils` | `yesnoctl` + `yesno-archive`: checkpoint, hot backup, restore, and continuous object archive |
+| `yesno-object` | experimental library: snapshots on object storage for one writer and many readers, with an optional remote WAL. Not used by `yesnod` |
+| `yesno-blob` | the append-only streams and KV adapters ( Redis, MemoryDB, objects ) behind that remote WAL |
 | `yesno-operator` | Kubernetes controller for retained-storage clusters, failover, and same-Pod plugin peers |
 | `yesno-e2e` | the scenario harness; Python driven by `monty` |
 | `yesno-c` | the host-independent C ABI. A separate cargo workspace at the Rust 1.100 floor |

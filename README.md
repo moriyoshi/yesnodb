@@ -24,8 +24,9 @@ Start with the [documentation index](docs/index.md) or the
 [getting-started guide](docs/getting-started.md). The documentation also includes
 guides to [data modeling](docs/data-modeling.md), the
 [query language](docs/query-language.md), [operations](docs/operations/index.md),
-[troubleshooting](docs/troubleshooting.md), and
-[integrations](docs/integrations.md).
+[troubleshooting](docs/troubleshooting.md),
+[integrations](docs/integrations.md), and the experimental
+[object storage](docs/object-storage.md) library.
 
 ## Project status
 
@@ -49,7 +50,9 @@ Implemented and covered by tests:
 - application-side adapters and version-locked plugins for OpenSearch and
   Elasticsearch;
 - PostgreSQL foreign-data, index, and table access methods;
-- a host-independent C ABI and an experimental MySQL 8.4 storage engine.
+- a host-independent C ABI and an experimental MySQL 8.4 storage engine;
+- an experimental [object-storage library](#object-storage) for one writer and
+  many read-only processes, with an optional remote write-ahead log.
 
 Known limitations relevant to deployment:
 
@@ -94,6 +97,9 @@ Known limitations relevant to deployment:
 - Snapshot eviction can occur to enforce the configured space-amplification
   policy.
 - PostgreSQL integration has the consistency and recovery limitations above.
+- The object-storage library is separate from `yesnod`, which cannot serve or
+  write its snapshots. Its stored formats can still change, failover is not
+  automatic, and it has been tested only with small databases.
 - MySQL integration has no two-phase prepare, so a crash between its commit
   and MySQL's binlog write can leave the two disagreeing.
 
@@ -493,6 +499,8 @@ operate on.
 | Package | Role |
 |---|---|
 | `yesno-core` | Containers, set and bit algebra, page store, WAL, MVCC, and `Db` |
+| [yesno-object](yesno-object/README.md) | Experimental [snapshots on object storage](#object-storage) for one writer and many readers, with an optional remote WAL |
+| `yesno-blob` | Append-only byte streams behind that remote WAL, stored in objects, Redis, or MemoryDB |
 | `yesno-opencl` | Optional device backend for batched blocked-view intersection counts |
 | `yesno-arrow` | Arrow selection masks, record-batch streams, and bulk building |
 | `yesno-datafusion` | Predicate lowering and the `yesno_lookup` table function |
@@ -577,6 +585,27 @@ bootstrap, a read-serving replica, role separation, and manual promotion:
 cargo build --release -p yesno-server -p yesno-server-utils
 ./yesno-server/dist/two-node.sh
 ```
+
+## Object storage
+
+The experimental [`yesno-object`](yesno-object/README.md) library shares a
+database through S3 or a compatible store. One writer publishes snapshots, and
+any number of readers follow it without connecting to it or running a replica.
+In tests on AWS with a small database, readers were 1.5 seconds behind at the
+median and 2.4 seconds at most.
+
+- Every publication is one consistent version across all keys and shards.
+- Publications upload only what changed.
+- The writer can also keep its write-ahead log in object storage, Redis or Amazon
+  MemoryDB. Acknowledged commits then survive the loss of the writer's host,
+  except with Redis, where they last as long as the Redis host's disk.
+- A new writer fences the old one with a higher term. Choosing the writer and the
+  term is up to the application.
+
+This is a Rust library, not a `yesnod` feature, and it does not replace
+[backups](docs/operations/backup.md). The
+[object storage guide](docs/object-storage.md) covers when to use it, setup,
+maintenance, measurements and limitations.
 
 ## Integration with other databases
 
@@ -676,6 +705,12 @@ No. The page store requires coherent local `pwrite` and `MAP_SHARED` behavior.
 It supports local filesystems on 64-bit Linux and macOS, not Windows or network
 filesystems such as NFS.
 
+### Can yesnodb store its data in S3?
+
+Not as a data directory. `yesno-archive` writes backups to S3, and the
+experimental [object-storage library](#object-storage) publishes snapshots there
+for read-only processes. The writer still works on a local copy.
+
 ## Performance and testing
 
 Core benchmarks cover set-operation kernels against the `roaring` crate,
@@ -711,6 +746,7 @@ cargo test --workspace
 ./scripts/gate-mysql.sh
 ./scripts/gate-search.sh
 ./scripts/gate-operator.sh
+./scripts/gate-redis.sh
 ./scripts/gate-filesystems.sh
 ./scripts/gate-mount-propagation.sh
 AWS_REGION=ap-northeast-1 ./scripts/gate-aws.sh
@@ -724,7 +760,11 @@ guest the filesystem gate boots. Building it for any one of those therefore
 prepares all five, and a later gate on an unchanged checkout reuses the retained
 layers. Set `YESNO_E2E_IMAGE` to choose a different tag.
 
-The mount-propagation gate is the exception: it uses stock containers rather
+The Redis gate tests the remote log of the object-storage library with stock Redis
+containers, including process kills, promotion, and full memory and disk. It also
+needs OpenSSL and Python 3 on the host.
+
+The mount-propagation gate is another exception: it uses stock containers rather
 than that image, because what it tests is the container runtime's own mount
 propagation, and running it inside the shared image would put the thing under
 test and the harness in the same namespace.
@@ -750,7 +790,9 @@ pulled onto an EC2 host, where the all-in-one artifact tree would be paid for in
 transfer on every billable run. The caller needs Terraform, AWS CLI,
 Docker Buildx, AWS credentials able to create that infrastructure and invoke
 SSM, and an explicit `AWS_REGION`. Set `YESNO_AWS_KEEP=1` only when intentionally
-retaining billable failure state for diagnosis.
+retaining billable failure state for diagnosis. `YESNO_AWS_ONLY=object` with
+`YESNO_AWS_EKS=0` runs only the object-storage tests, which add an S3 bucket and a
+MemoryDB cluster and force one failover.
 
 ## Platform
 

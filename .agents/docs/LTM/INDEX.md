@@ -26,6 +26,7 @@ Documents arrive here two ways:
 
 | Document | Summary |
 |----------|---------|
+| [Object storage for shared readers](./swmr-object-storage.md) | Checkpoint measurements, shared snapshot implementation, WAL recovery and process-kill tests. |
 | [Milestones and System Boundaries](./milestones-and-system-boundaries.md) | Milestone gates, deliberate scope limits, and the architectural promises between them. |
 | [Container Representations and Roaring Compatibility](./container-representations-and-roaring-compatibility.md) | Container invariants, canonical codecs, Roaring interoperability, and representation transitions. |
 | [Set Algebra Kernels and Cardinality](./set-algebra-kernels-and-cardinality.md) | Eager kernels, range mutation, cardinality-only paths, and specialization discipline. |

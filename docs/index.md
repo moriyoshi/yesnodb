@@ -20,6 +20,10 @@ the project README before it holds important data.
   Tantivy, search engines, language clients, and the experimental PostgreSQL
   and MySQL extensions.
 
+- [Object storage](object-storage.md) covers the experimental library that
+  publishes snapshots to S3 for many read-only processes, with an optional remote
+  write-ahead log.
+
 ## Run and recover a service
 
 - [Operations](operations/index.md) states the operating envelope and leads to

@@ -3,6 +3,9 @@
 yesnodb separates its storage engine from Arrow, DataFusion, Flight, and its
 database and search-engine adapters. Each surface has a different contract.
 
+To share a database with read-only processes through an object store instead, see
+the experimental [object storage](object-storage.md) library.
+
 ## Capability matrix
 
 This table compares the main query surfaces. The language clients and external
